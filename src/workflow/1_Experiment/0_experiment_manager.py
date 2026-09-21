@@ -12,6 +12,22 @@ import os, os.path, sys, errno
 import math, time
 from copy import deepcopy
 import random
+# <<< MOVING YEAR / MASTER VARIABLE: shared constants
+MASTER_NEUTRAL_VALUE = 1.0   # kept for reference; RAW master value is used (see Change 9)
+_EMPTY_CELL = ('', '-', 'nan', 'NaN', 'None', 'n.a.')   # placeholders meaning 'not specified'
+# <<< YES_OFF: the zeroing offset is read PER ROW from the 'Dep_Offset_Years'
+# column of Interface_RDM.xlsx (see DEP_OFFSET_COL below). No global constant.
+DEP_OFFSET_COL = 'Dep_Offset_Years'   # interface column holding the YES_OFF offset
+# <<< RAMP_PLATEAU: optional per-row column. 'YES' inverts the year draw (u -> 1-u) so
+# an EARLY target year pairs with a HIGH multiplier instead of a low one.
+INVERT_YEAR_COL = 'Invert_Year_Draw'
+# <<< EXP_PLATEAU: curvature of the "flat first, then dip" glide (see interpolation_exp_plateau).
+# 1.0 == linear (identical to Ramp_Plateau); > 1 (e.g. 2-3) HOLDS near the baseline first
+# then dips increasingly to the target (rounded shoulder at the top -- the shape wanted for
+# the emission futures); < 1 gives the opposite (an early dip that eases in). Single tunable
+# knob shared by every Exp_Plateau row. To SAMPLE curvature across futures instead of fixing
+# it, that would need its own uncertainty row/hypercube dimension -- not done here.
+EXP_PLATEAU_CURVATURE = 1.75
 import re, linecache, gc, csv, scipy, shutil
 from pyDOE import * # SOURCE: https://pypi.org/project/lhsmdu/. https://pythonhosted.org/pyDOE/randomized.html#latin-hypercube
 import pyarrow
@@ -39,6 +55,428 @@ finally:
 sys.path.insert(0, _script_dir)
 import local_dataset_creator_0
 import local_dataset_creator_f
+
+
+############################################################################################################################################################################################################
+#
+#  Two-anchor (intermediate-year) trajectory support
+#  -------------------------------------------------
+#  The baseline pipeline pins a single LHS target at the final year and
+#  interpolates baseline -> final. To also control an INTERMEDIATE year
+#  (e.g. 2030 for livestock demand), set two per-row columns in the
+#  Uncertainty_Table:
+#
+#      Intermediate_Year_of_Uncertainty   e.g. 2030   (per row, blank = off)
+#      Intermediate_Value                  e.g. 12.5   (per row, fixed value)
+#
+#  When both are present (and Initial_Year < Intermediate_Year < final year),
+#  the trajectory becomes piecewise:
+#      baseline(Initial_Year) -> Intermediate_Value @ Intermediate_Year
+#                             -> final_value         @ last_year_analysis
+#  The intermediate value is a FIXED level read from the table (same across
+#  futures); the final value remains the per-future LHS sample.
+#
+#  NOTE: each segment is interpolated LINEARLY (in multiplicative mode the
+#  table values are treated as multipliers of the baseline at each anchor
+#  year). The per-segment shape does NOT follow Logistic/Step/non-linear in
+#  two-anchor mode; if you need shaped segments that is a later extension.
+#  When the columns are absent/blank, the original single-anchor AUX.*
+#  behavior is reproduced EXACTLY.
+#
+############################################################################################################################################################################################################
+
+
+def _interp_two_anchor(time_list, value_list, mid_value, mid_year,
+                       final_value, last_year, initial_year,
+                       multiplicative=False):
+    """Two-anchor trajectory.
+
+    multiplicative=True  (e.g. Final_Value_Multiplicative on a Time_Series):
+        Interpolate a MULTIPLIER through the anchors and apply it to the
+        baseline at every year, so the baseline's time profile (shape) is
+        preserved and the future hugs the future-0 curve, just scaled:
+            multiplier = 1.0        at initial_year
+                       = mid_value  at mid_year
+                       = final_value at last_year   (linear between anchors)
+            new[year]  = baseline[year] * multiplier[year]
+
+    multiplicative=False (absolute targets):
+        Straight segments in absolute space:
+            baseline(initial_year) -> mid_value @ mid_year -> final_value @ last_year
+    """
+    new_values = list(value_list)
+
+    if multiplicative:
+        # Interpolate the multiplier through (initial_year,1) -> (mid_year,mid)
+        # -> (last_year,final), then scale the baseline at each year.
+        for i, yr in enumerate(time_list):
+            if yr <= initial_year:
+                mult = 1.0
+            elif yr <= mid_year:
+                frac = (yr - initial_year) / float(mid_year - initial_year)
+                mult = 1.0 + frac * (float(mid_value) - 1.0)
+            else:
+                frac = (yr - mid_year) / float(last_year - mid_year)
+                mult = float(mid_value) + frac * (float(final_value) - float(mid_value))
+            new_values[i] = float(value_list[i]) * mult
+        return new_values
+
+    # ---- absolute mode: straight segments between absolute targets ----
+    try:
+        base_idx = time_list.index(initial_year)
+    except ValueError:
+        base_idx = 0
+    base_val = float(value_list[base_idx])
+    for i, yr in enumerate(time_list):
+        if yr <= initial_year:
+            continue
+        elif yr <= mid_year:
+            frac = (yr - initial_year) / float(mid_year - initial_year)
+            new_values[i] = base_val + frac * (float(mid_value) - base_val)
+        else:
+            frac = (yr - mid_year) / float(last_year - mid_year)
+            new_values[i] = float(mid_value) + frac * (float(final_value) - float(mid_value))
+    return new_values
+
+
+def dispatch_interpolation(Math_Type, Explored_Parameter_of_X,
+                           time_list, value_list, final_value,
+                           last_year, initial_year,
+                           intermediate_year=None, intermediate_value=None,
+                           reference_initial_year=None):
+    """Single point that chooses the trajectory interpolation.
+
+    If a valid intermediate (year, value) pair is supplied and lies strictly
+    between initial_year and last_year, build a two-anchor piecewise path.
+    Otherwise reproduce the original single-anchor AUX.* dispatch exactly.
+    """
+    # <<< VALUE_AT_INITIAL_YEAR: the flexed target is anchored to the (possibly
+    # moving) Initial_Year_of_Uncertainty, NOT the last model year. `initial_year`
+    # carries the per-future SAMPLED onset (Y); `reference_initial_year` carries the
+    # FIXED Initial_Year_of_Uncertainty (O). When the caller passes no reference
+    # (a fixed-year row) O == Y and the hold window collapses to nothing.
+    if Explored_Parameter_of_X == 'Value_at_Initial_year_of_uncertainty':
+        _ref = reference_initial_year if reference_initial_year is not None else initial_year
+        return interpolation_value_at_initial_year(
+            time_list, value_list, final_value,
+            Math_Type, _ref, initial_year, last_year)
+
+    # <<< RAMP_PLATEAU: handled BEFORE the two-anchor test, because it re-uses the SAME
+    # column (Intermediate_Year_of_Uncertainty) with a different meaning -- the RAMP
+    # START year rather than a mid-horizon anchor. Without this early return a populated
+    # Intermediate_Min/Max would silently hijack the row.
+    if Math_Type == 'Ramp_Plateau':
+        return interpolation_ramp_plateau(
+            time_list, value_list, final_value, initial_year, intermediate_year)
+
+    # <<< EXP_PLATEAU: the SHAPED ("flat first, then dip") twin of Ramp_Plateau. Same
+    # plumbing -- fixed ramp start = Intermediate_Year_of_Uncertainty, per-future SAMPLED
+    # target year (initial_year), plateau level = multiplier x baseline[target] -- but the
+    # descending segment holds near the baseline first and then dips (rounded shoulder at
+    # the top) instead of a straight line. curvature=1 reproduces Ramp_Plateau exactly; the
+    # strength is the module constant EXP_PLATEAU_CURVATURE. Handled BEFORE the two-anchor
+    # test for the same reason as Ramp_Plateau: it re-uses the Intermediate_Year column as
+    # the ramp START, so a populated Intermediate_Min/Max must not hijack the row.
+    if Math_Type == 'Exp_Plateau':
+        return interpolation_exp_plateau(
+            time_list, value_list, final_value, initial_year, intermediate_year,
+            curvature=EXP_PLATEAU_CURVATURE)
+
+    # <<< DOUBLE STEP: a Step row with an intermediate anchor must stay a STEP.
+    # Without this guard the generic two_anchor branch below fires first and
+    # LINEARLY interpolates baseline -> intermediate -> final, silently discarding
+    # X_Mathematical_Type='Step'. Here final_value is the FIRST plateau (Min/Max,
+    # from initial_year) and intermediate_value is the SECOND plateau
+    # (Intermediate_Min/Max, from intermediate_year).
+    if (Math_Type == 'Step'
+            and intermediate_year is not None and intermediate_value is not None
+            and initial_year < intermediate_year < last_year):
+        return interpolation_double_step(
+            time_list, value_list,
+            final_value, intermediate_value,
+            initial_year, intermediate_year)
+
+    two_anchor = (
+        intermediate_year is not None and intermediate_value is not None
+        and initial_year < intermediate_year < last_year
+    )
+    if two_anchor:
+        multiplicative = (Explored_Parameter_of_X == 'Final_Value_Multiplicative')
+        return _interp_two_anchor(
+            time_list, value_list,
+            intermediate_value, intermediate_year,
+            final_value, last_year, initial_year,
+            multiplicative=multiplicative,
+        )
+
+    # ---- original single-anchor behavior (unchanged) ----
+    # <<< MOVING YEAR (Shift): relocate baseline profile onto the sampled onset year.
+    if Math_Type == 'Shift' and Explored_Parameter_of_X == 'Onset_Year':
+        # initial_year is ALREADY the per-future sampled year (Change 9 overwrites it).
+        return interpolation_shift_onset(time_list, value_list, initial_year)
+    # <<< MOVING YEAR (Shift/Final_Year): value stays at its active level until the
+    # sampled year, then turns to 0 -- for retirements/decommissioning (e.g. Morupule).
+    if Math_Type == 'Shift' and Explored_Parameter_of_X == 'Final_Year':
+        return interpolation_final_year(time_list, value_list, initial_year)
+    if Math_Type == 'Time_Series':
+        if Explored_Parameter_of_X == 'Final_Value_Multiplicative':
+            return AUX.interpolation_multiplicative_final(time_list, value_list, final_value, last_year, initial_year)
+        return AUX.interpolation_non_linear_final(time_list, value_list, final_value, last_year, initial_year)
+    elif Math_Type == 'Constant':
+        return AUX.interpolation_constant_trajectory(time_list, value_list, initial_year)
+    elif Math_Type == 'Linear':
+        return AUX.interpolation_linear(time_list, value_list, final_value, last_year, initial_year)
+    elif Math_Type == 'Logistic':
+        return AUX.interpolation_logistic_trajectory(time_list, value_list, final_value, last_year, initial_year)
+    elif Math_Type == 'Step':
+        return AUX.interpolation_step(time_list, value_list, final_value, initial_year)
+    return list(value_list)
+
+
+# <<< MOVING YEAR (Shift): relocate a profile so its first nonzero value lands
+# on the sampled onset year; zero-fill vacated years; drop values past the end.
+def interpolation_shift_onset(time_list, value_list, sampled_onset_year):
+    vals = [float(v) for v in value_list]
+    nz = [i for i, v in enumerate(vals) if v != 0.0]
+    if not nz:
+        return vals
+    delta = int(sampled_onset_year) - int(time_list[nz[0]])
+    if delta == 0:
+        return vals
+    new_vals = [0.0] * len(vals)
+    for i in nz:
+        j = i + delta
+        if 0 <= j < len(new_vals):
+            new_vals[j] = vals[i]
+    return new_vals
+
+# <<< MOVING YEAR (Shift/Final_Year): hold the active (pre-drop) value up to the
+# year BEFORE the sampled year, then 0 from the sampled year onward. Flexes the
+# year a value 'turns off' -- e.g. ResidualCapacity of PWRCOA002 (Morupule B):
+# 0.6 until the sampled decommission year, 0 from that year. Handles both
+# EARLIER retirement (shrinks the plateau) and LATER retirement (extends the
+# 0.6 into years that were originally 0).
+def interpolation_final_year(time_list, value_list, sampled_final_year):
+    vals = [float(v) for v in value_list]
+    nz = [i for i, v in enumerate(vals) if v != 0.0]
+    if not nz:
+        return vals
+    active = vals[nz[0]]          # the pre-drop level (e.g. 0.6)
+    Y = int(sampled_final_year)   # first year the value becomes 0
+    return [active if int(y) < Y else 0.0 for y in time_list]
+
+
+# <<< RAMP_PLATEAU: baseline -> linear ramp -> flat plateau.
+# Three inputs, all already carried by the pipeline:
+#   start_year   = Intermediate_Year_of_Uncertainty (FIXED, e.g. 2025). The year the
+#                  futures begin to diverge from one another.
+#   target_year  = the per-future SAMPLED year, drawn from
+#                  [Initial_Year_of_Uncertainty, Initial_Year_2] (e.g. 2035..2045).
+#   multiplier   = the per-future LHS draw from [Min_Value, Max_Value]. It scales the
+#                  BASELINE VALUE OF THE TARGET YEAR -- which is what makes this
+#                  'Initial_Value_Multiplicative' rather than Final_Value_Multiplicative:
+#                  the anchor is the (moving) year of uncertainty, not the last model year.
+# Shape:
+#   year <  start_year   -> baseline, untouched
+#   start_year..target   -> straight line from baseline[start_year] to the target level
+#   year >  target_year  -> FLAT at the target level. A true plateau in model units, not a
+#                           constant multiplier, so it holds even if the baseline drifts.
+# The target is computed per member from that member's OWN baseline, so one row can cover
+# several commodities/technologies and they all fan proportionally.
+def interpolation_ramp_plateau(time_list, value_list, multiplier, target_year, start_year):
+    years = [int(y) for y in time_list]
+    vals = [float(v) for v in value_list]
+    if not years:
+        return vals
+
+    # ---- target level = multiplier x baseline at the sampled target year ----
+    Y = int(target_year)
+    if Y in years:
+        base_at_Y = vals[years.index(Y)]
+    elif Y > years[-1]:
+        base_at_Y = vals[-1]      # target year past the horizon: fall back to the last year
+    else:
+        base_at_Y = vals[0]
+    target = float(multiplier) * base_at_Y
+
+    # ---- ramp start ----
+    S = years[0] if start_year is None else int(start_year)
+    if S < years[0]:
+        S = years[0]
+    if S >= Y:
+        # Degenerate (ramp starts at or after the target year): behave as a step at the
+        # target rather than dividing by zero or silently doing nothing.
+        return [vals[i] if years[i] < Y else target for i in range(len(vals))]
+    base_at_S = vals[years.index(S)] if S in years else vals[0]
+
+    out = []
+    for i, yr in enumerate(years):
+        if yr < S:
+            out.append(vals[i])
+        elif yr <= Y:
+            frac = (yr - S) / float(Y - S)
+            out.append(base_at_S + frac * (target - base_at_S))
+        else:
+            out.append(target)
+    return out
+
+
+# <<< EXP_PLATEAU: baseline -> SHAPED "flat first, then dip" glide -> flat plateau.
+# Identical contract to interpolation_ramp_plateau (same three inputs: the fixed ramp
+# START year, the per-future SAMPLED target year, and the multiplier that scales the
+# baseline of the target year to give the plateau level). The ONLY difference is the
+# shape of the descending segment: instead of a straight line it follows
+#     value(y) = target + (base_at_S - target) * (1 - frac ** curvature)
+# where frac walks 0 -> 1 from the ramp start to the target year. curvature = 1 is the
+# straight line (identical to Ramp_Plateau); curvature > 1 makes the curve HOLD near the
+# baseline first (a rounded shoulder at the top) and then dip increasingly, landing EXACTLY
+# on the target at the sampled year, then holding flat; curvature < 1 flips that into an
+# early dip that eases into the target. With multiplier = 0 the plateau level is 0, giving
+# a "flat first, then dip to zero" glide -- the shape requested for the emission futures
+# (hold near the baseline off the plateau, then curve down to a per-future net-zero year).
+def interpolation_exp_plateau(time_list, value_list, multiplier, target_year, start_year,
+                              curvature=1.75):
+    years = [int(y) for y in time_list]
+    vals = [float(v) for v in value_list]
+    if not years:
+        return vals
+
+    # ---- target level = multiplier x baseline at the sampled target year ----
+    Y = int(target_year)
+    if Y in years:
+        base_at_Y = vals[years.index(Y)]
+    elif Y > years[-1]:
+        base_at_Y = vals[-1]      # target year past the horizon: fall back to the last year
+    else:
+        base_at_Y = vals[0]
+    target = float(multiplier) * base_at_Y
+
+    # ---- ramp start ----
+    S = years[0] if start_year is None else int(start_year)
+    if S < years[0]:
+        S = years[0]
+    if S >= Y:
+        # Degenerate (ramp starts at or after the target year): behave as a step at the
+        # target rather than dividing by zero or silently doing nothing.
+        return [vals[i] if years[i] < Y else target for i in range(len(vals))]
+    base_at_S = vals[years.index(S)] if S in years else vals[0]
+
+    # <<< EXP_PLATEAU: curvature must be a positive real. Fall back to linear (1.0) on
+    # anything else -- a NaN or <=0 knob should degrade loudly-but-safely to Ramp_Plateau
+    # behaviour rather than poison the slice with NaN or invert the glide.
+    try:
+        p_exp = float(curvature)
+        if p_exp != p_exp or not (p_exp > 0.0):   # reject NaN and <= 0
+            p_exp = 1.0
+    except (TypeError, ValueError):
+        p_exp = 1.0
+
+    out = []
+    for i, yr in enumerate(years):
+        if yr < S:
+            out.append(vals[i])
+        elif yr <= Y:
+            frac = (yr - S) / float(Y - S)          # 0 at start -> 1 at target
+            # "flat first, then dip": w stays near 1 early and only falls to 0 near the
+            # target year, so the curve HOLDS near baseline (rounded shoulder at the top)
+            # and then dips increasingly. curvature > 1 = flat-then-dip; = 1 = linear;
+            # < 1 = the opposite (an early dip that eases into the target).
+            w = 1.0 - frac ** p_exp                 # 1 -> 0
+            out.append(target + (base_at_S - target) * w)
+        else:
+            out.append(target)
+    return out
+
+
+# <<< DOUBLE STEP: a Step math_type that ALSO carries an intermediate anchor.
+# Produces a TWO-LEVEL step (not the linear two-anchor ramp):
+#     year <  year_1              -> baseline, untouched
+#     year_1 <= year <  year_2    -> level_1 (drawn from Min_Value/Max_Value)
+#     year >= year_2              -> level_2 (drawn from Intermediate_Min/Max)
+# This is what 'a step in <year_1> and another step in <year_2>' means, e.g.
+# an EV-share cap that jumps at 2035 and again at 2050. Both levels are ABSOLUTE
+# target values (as in AUX.interpolation_step), NOT multipliers, so a baseline of
+# 0.98 can be replaced outright.
+def interpolation_double_step(time_list, value_list, level_1, level_2,
+                              year_1, year_2):
+    y1 = int(year_1)
+    y2 = int(year_2)
+    out = []
+    for yr, v in zip(time_list, value_list):
+        yr = int(yr)
+        if yr < y1:
+            out.append(v)
+        elif yr < y2:
+            out.append(float(level_1))
+        else:
+            out.append(float(level_2))
+    return out
+
+
+# <<< VALUE_AT_INITIAL_YEAR: the flexed target is anchored to the (possibly moving)
+# Initial_Year_of_Uncertainty rather than to the last model year. Two years drive it:
+#   reference_year (O) = the FIXED Initial_Year_of_Uncertainty (e.g. 2030). It marks
+#                        where the baseline stops and defines the 'pre-target' level
+#                        that gets extended across any delay -- the baseline value of
+#                        the year BEFORE O (e.g. 2029, the last intermediary target).
+#   onset_year (Y)     = the per-future SAMPLED year in [O, Initial_Year_2] (e.g. 2032).
+#                        The flexed target is REACHED at Y and held flat to the end.
+# Shape for a Step (the crop supply target case):
+#   year <  O      -> baseline, untouched  (the 25/39/52/66 % intermediary ramp)
+#   O <= yr < Y    -> HOLD the pre-target level (baseline[O-1]); this 'extends the
+#                     value from the year before O' across the delay window
+#   year >= Y      -> the sampled target (ABSOLUTE for Step, as interpolation_step)
+# When Y == O (Initial_Year_2 blank, or a future that samples O) the hold window is
+# empty and the target simply applies from O onward.
+# For Linear / Logistic / Time_Series the [O, Y) window RAMPS pre-target -> target so
+# the target is reached at Y (then flat); there the level is a multiplier on the
+# reference-year baseline rather than an absolute. Step is the path the interface uses.
+def interpolation_value_at_initial_year(time_list, value_list, target,
+                                        math_type, reference_year, onset_year,
+                                        last_year):
+    years = [int(y) for y in time_list]
+    vals = [float(v) for v in value_list]
+    if not years:
+        return vals
+    O = int(reference_year)
+    Y = int(onset_year)
+    if Y < O:
+        Y = O
+    mt = str(math_type).strip()
+
+    # pre-target level = baseline value of the year BEFORE the reference year.
+    if (O - 1) in years:
+        pre_value = vals[years.index(O - 1)]
+    elif O in years:
+        pre_value = vals[years.index(O)]
+    else:
+        pre_value = vals[0]
+
+    # target level reached at the onset year.
+    if mt == 'Step':
+        target_level = float(target)                      # ABSOLUTE (interpolation_step convention)
+    else:
+        base_at_O = vals[years.index(O)] if O in years else pre_value
+        target_level = base_at_O * float(target)          # multiplier on the reference-year baseline
+
+    shaped = (mt in ('Linear', 'Logistic', 'Time_Series')) and (Y > O)
+    out = []
+    for i, yr in enumerate(years):
+        if yr < O:
+            out.append(vals[i])                           # baseline, untouched
+        elif yr < Y:
+            if shaped:                                    # ramp pre_value -> target across [O, Y)
+                frac = (yr - O) / float(Y - O)
+                if mt == 'Logistic':
+                    frac = 1.0 / (1.0 + math.exp(-6.0 * (frac - 0.5)))
+                out.append(pre_value + frac * (target_level - pre_value))
+            else:
+                out.append(pre_value)                     # Step: hold the pre-target level
+        else:
+            out.append(target_level)                      # onset reached -> flat target
+    return out
+
+
 
 '''
 We implement OSEMOSYS in a procedimental code
@@ -158,6 +596,37 @@ def fix_udc_ev_penetration_coefficients(inherited_scenarios, scenario_list, all_
         if scen not in inherited_scenarios:
             continue
 
+        # ---------------------------------------------------------------------
+        # Build the sign reference from the UNPERTURBED baseline (future 0).
+        #
+        # The baseline holds the mathematically intended sign for every
+        # (param, udc, tech, year). The EV caps do NOT share a single sign
+        # convention: BAU uses electric>0 / conventional<0, whereas BPNT's
+        # car/bus/LTR/MCY/MNB caps use the OPPOSITE (electric<0 / conventional>0),
+        # and HTR/MTR differ again. A hard-coded "conventional<0 / electric>0"
+        # rule is therefore wrong for some scenarios and silently overwrites
+        # correct coefficients with +/-EPSILON (this is what zeroed out the
+        # BPNT EV mandate). Referencing the baseline sign is convention-agnostic:
+        # we correct a coefficient only if the perturbation actually FLIPPED its
+        # sign relative to baseline, clamping it back to EPSILON with the
+        # baseline's sign.
+        # ---------------------------------------------------------------------
+        baseline_sign = {}
+        base_fut = 0
+        if base_fut in inherited_scenarios[scen]:
+            for param_name in UDC_PARAMS:
+                bdata = inherited_scenarios[scen][base_fut].get(param_name)
+                if not bdata or 'u' not in bdata or 't' not in bdata or 'value' not in bdata:
+                    continue
+                b_years = bdata.get('y', ['?'] * len(bdata['value']))
+                for j in range(len(bdata['value'])):
+                    u = str(bdata['u'][j])
+                    if u not in EV_UDCS:
+                        continue
+                    bv = float(bdata['value'][j])
+                    key = (param_name, u, str(bdata['t'][j]), str(b_years[j]))
+                    baseline_sign[key] = (bv > 0) - (bv < 0)   # +1, -1, or 0
+
         for fut in all_futures:
             if fut not in inherited_scenarios[scen]:
                 continue
@@ -192,31 +661,24 @@ def fix_udc_ev_penetration_coefficients(inherited_scenarios, scenario_list, all_
                     year = str(year_list[i])
                     value = float(value_list[i])
 
-                    # Classify technology by substring pattern
-                    is_conventional = any(pat in tech_name for pat in CONVENTIONAL_PATTERNS)
-                    is_electric = ELECTRIC_PATTERN in tech_name
-
                     # ---------------------------------------------------------
-                    # SIGN CHECK AND CORRECTION
+                    # SIGN CHECK AND CORRECTION (baseline-referenced)
                     # ---------------------------------------------------------
-                    if is_conventional and value >= 0:
-                        # Conventional coefficient MUST be negative.
-                        # A non-negative value means the perturbation pushed
-                        # it past zero, breaking the constraint logic.
-                        old_value = value
-                        data['value'][i] = -EPSILON
-                        corrections_summary[corrections_key].append(
-                            (udc_name, year, tech_name, param_name, old_value, -EPSILON)
-                        )
-                        total_corrections += 1
+                    want = baseline_sign.get((param_name, udc_name, tech_name, year))
+                    if not want:
+                        # No baseline reference for this entry (or baseline is
+                        # exactly 0): leave the coefficient untouched.
+                        continue
 
-                    elif is_electric and value <= 0:
-                        # Electric coefficient MUST be positive.
-                        # A non-positive value would invert the constraint.
+                    cur = (value > 0) - (value < 0)
+                    if value != 0 and cur != want:
+                        # Perturbation flipped the sign relative to baseline ->
+                        # clamp back to EPSILON carrying the baseline's sign.
                         old_value = value
-                        data['value'][i] = EPSILON
+                        new_value = want * EPSILON
+                        data['value'][i] = new_value
                         corrections_summary[corrections_key].append(
-                            (udc_name, year, tech_name, param_name, old_value, EPSILON)
+                            (udc_name, year, tech_name, param_name, old_value, new_value)
                         )
                         total_corrections += 1
 
@@ -532,6 +994,11 @@ def fix_re_nonre_share_per_row(inherited_scenarios, scenario_list, all_futures,
     n_rows_active = 0
 
     for x_num, row_info in experiment_dictionary.items():
+        # <<< SECONDARY: these rows also populate RE_Techs/NonRE_Techs, but they encode a
+        # reallocation (handled by apply_secondary_reallocation), NOT a sum-to-constant
+        # share. Running this fixer on them would overwrite the reallocated values.
+        if str(row_info.get('Dependency_Flag', 'NO')).strip().upper() in SECONDARY_ALL_FLAGS:
+            continue
         re_techs = row_info.get('RE_Techs') or []
         nonre_techs = row_info.get('NonRE_Techs') or []
         if not re_techs or not nonre_techs:
@@ -551,10 +1018,17 @@ def fix_re_nonre_share_per_row(inherited_scenarios, scenario_list, all_futures,
         # the invariant is enforced per second-set value in the loop below.
         # A row with no real second set falls back to [None] (the parameter has
         # no second dimension to filter on).
-        second_sets = row_info.get('Involved_Second_Sets_in_Osemosys') or []
+        # <<< RE/NonRE SECOND-SET: prefer the DEDICATED column. Fall back to the
+        # general Involved_Second_Sets_in_Osemosys only for backward compatibility.
+        second_sets = row_info.get('Involved_Second_Sets_for_RE_and_NonRE_Tech') or []
+        if not second_sets:
+            second_sets = row_info.get('Involved_Second_Sets_in_Osemosys') or []
         second_set_values = [c for c in second_sets if c and c != '-']
         if not second_set_values:
             second_set_values = [None]
+        # Scenarios this row applies to (a bpnt-only row must not scan bau).
+        involved_scen = [str(s).strip() for s in (row_info.get('Involved_Scenarios') or [])
+                         if str(s).strip() and str(s).strip() != '-']
 
         initial_year = row_info.get('Initial_Year_of_Uncertainty')
         try:
@@ -570,6 +1044,9 @@ def fix_re_nonre_share_per_row(inherited_scenarios, scenario_list, all_futures,
         for scen in scenario_list:
             if scen not in inherited_scenarios:
                 continue
+            # <<< RE/NonRE SECOND-SET: skip scenarios this row does not apply to.
+            if involved_scen and str(scen) not in involved_scen:
+                continue
             for fut in all_futures:
                 if fut not in inherited_scenarios[scen]:
                     continue
@@ -581,15 +1058,36 @@ def fix_re_nonre_share_per_row(inherited_scenarios, scenario_list, all_futures,
                 # process them one at a time so techs shared across UDCs at the
                 # same (r, y) never collide in idx_by_key below.
                 for second_set in second_set_values:
-                    # Detect optional second-set column key (e.g. 'u' for UDC)
+                    # <<< RE/NonRE SECOND-SET: locate the data column holding this
+                    # second-set value. Scan EVERY set-column (not a hardcoded
+                    # shortlist) so detection cannot silently fail.
                     second_key = None
                     if second_set is not None:
-                        for candidate in ('u', 'e', 'f', 's'):
-                            if candidate in pdata and second_set in [str(x) for x in pdata[candidate]]:
-                                second_key = candidate
-                                break
+                        for candidate in pdata.keys():
+                            if candidate in ('value', 'y', 't', 'r'):
+                                continue
+                            try:
+                                if second_set in [str(x) for x in pdata[candidate]]:
+                                    second_key = candidate
+                                    break
+                            except TypeError:
+                                continue
+                        if second_key is None:
+                            # The second set was REQUIRED but is absent from this
+                            # scenario's data. Never proceed unfiltered: without the
+                            # filter, a tech owning several rows at the same (r,t,y)
+                            # (e.g. PWRCOA003: PWRREN + PWRCOA003BAL) would collapse
+                            # and the fix could read/write the WRONG row. Skip.
+                            if involved_scen and str(scen) in involved_scen:
+                                print(f'    RE/NonRE Fix WARNING [X_Num={x_num}]: second set '
+                                      f'{second_set!r} not found in {parameter} for involved '
+                                      f'scenario {scen!r}; skipping this group.')
+                            continue
 
-                    # Build a lookup: (r, t, y) -> idx, filtered by second_set when relevant
+                    # Lookup (r, t, y) -> idx, STRICTLY filtered to this second set.
+                    # Both the RE read and the non-RE write use this same filtered
+                    # map, so non-RE techs are only perturbed on rows belonging to
+                    # the declared second set.
                     idx_by_key = {}
                     n_entries = len(pdata.get('value', []))
                     for i in range(n_entries):
@@ -631,14 +1129,25 @@ def fix_re_nonre_share_per_row(inherited_scenarios, scenario_list, all_futures,
                         # techs actually present. abs() handles the sign convention
                         # (RE coefficients are negative, non-RE positive).
                         re_coef = abs(re_sum / re_found)
-                        new_value_each = sum_to_value - re_coef
+                        # Magnitude of the NonRE coefficient that makes
+                        # |coef_RE| + |coef_NonRE| == Sum_To_Value.
+                        new_magnitude = sum_to_value - re_coef
 
                         for t in nonre_techs:
                             i = idx_by_key.get((r, t, y))
                             if i is None:
                                 continue
                             old = float(pdata['value'][i])
-                            new = round(new_value_each, 10)
+                            # <<< SIGN FIX: keep the NonRE coefficient's own sign.
+                            # For EV-cap UDCs the conventional techs carry a NEGATIVE
+                            # coefficient (-p); writing the bare positive magnitude
+                            # (Sum_To_Value - |RE|) flips it and makes the cap
+                            # infeasible. Preserve sign(old); if old is exactly 0 the
+                            # sign is unknowable, so fall back to whatever sign the
+                            # RE side is NOT using (RE and NonRE always oppose): here
+                            # RE is positive for the EV caps, so default NonRE to -1.
+                            nonre_sign = -1.0 if old < 0 else (1.0 if old > 0 else -1.0)
+                            new = round(nonre_sign * new_magnitude, 10)
                             if abs(old - new) > 1e-9:
                                 pdata['value'][i] = new
                                 corrections.append((x_num, scen, fut, r, y, t, old, new))
@@ -662,6 +1171,654 @@ def fix_re_nonre_share_per_row(inherited_scenarios, scenario_list, all_futures,
 
 
 ############################################################################################################################################################################################################
+#
+#  SECONDARY dependency: post-perturbation reallocation between two groups
+#  ----------------------------------------------------------------------
+#
+#  PURPOSE
+#  -------
+#  A "SECONDARY" row does NOT perturb the model on its own. It runs AFTER every
+#  ordinary perturbation has been applied and RE-DISTRIBUTES the already
+#  perturbed values of one parameter between two groups of technologies or
+#  commodities. Typical use case: a modal shift in transport, where public
+#  transport demand grows at the expense of private vehicles.
+#
+#      RE_Techs      = TRABUS ; TRAMNB    <- the group that GAINS
+#      NonRE_Techs   = TRACAR ; TRAMCY    <- the group that LOSES
+#      Exact_Parameters_Involved_in_Osemosys = AccumulatedAnnualDemand
+#      Min_Value / Max_Value = 1.0 / 1.2  <- LHS-sampled gain factor per future
+#
+#  "SECONDARY_DEP" FOLLOWER ROWS
+#  -----------------------------
+#  A demand shift is rarely enough on its own: the technologies that serve the
+#  demand usually carry their own constraints (expansion limits, UDC constants,
+#  ...) which must move by the SAME factor or the model is asked to satisfy a
+#  demand it is not allowed to meet.
+#
+#  Rows marked Dependency='SECONDARY_DEP' immediately BELOW a SECONDARY row
+#  inherit the factors that row computed and apply them to a DIFFERENT
+#  parameter with a DIFFERENT member list. They sample nothing, own no
+#  Min_Value/Max_Value, and never re-balance: they simply multiply.
+#
+#      X_Num 40  SECONDARY      AccumulatedAnnualDemand
+#                               RE   = TRABUS ; TRAMNB
+#                               NonRE= TRACAR ; TRAMCY
+#      X_Num 41  SECONDARY_DEP  TechnologyActivityIncreaseByModeLimit
+#                               RE   = TRAELCBUSCUR ; ... ; TRADSLMNBNEW
+#                               NonRE= TRADSLCARCUR ; ... ; TRAGSLMCYCUR
+#      X_Num 42  SECONDARY_DEP  UDCConstant
+#                               RE   = TRABUSCAP
+#                               NonRE= TRACARCAP ; TRAMCYCAP
+#
+#  A follower keeps its OWN Exact_Parameters_Involved_in_Osemosys, RE_Techs,
+#  NonRE_Techs, Involved_Second_Sets_for_RE_and_NonRE_Tech and
+#  Involved_Scenarios; everything else (multiplier, profile, onset year,
+#  balancing mode) comes from its primary. The chain must be CONTIGUOUS in
+#  X_Num: any non-SECONDARY row in between ends it.
+#
+#  INTERFACE COLUMNS READ (on the SECONDARY row itself)
+#  ----------------------------------------------------
+#    Dependency                                  'SECONDARY'
+#    Exact_Parameters_Involved_in_Osemosys       parameter(s) to reallocate
+#                                                (must already be perturbed by
+#                                                 other rows of the experiment)
+#    Min_Value / Max_Value                       bounds of the LHS-sampled
+#                                                multiplier m applied to the
+#                                                GAINING group
+#    RE_Techs                                    gaining techs / commodities
+#    NonRE_Techs                                 losing techs / commodities
+#    Involved_Second_Sets_for_RE_and_NonRE_Tech  optional second-set filter
+#                                                (e.g. MODE_OF_OPERATION, UDC);
+#                                                each value is an INDEPENDENT
+#                                                balancing group
+#    Sum_To_Value                                what is conserved (see below)
+#    Initial_Year_of_Uncertainty                 first year of the reallocation
+#    X_Mathematical_Type                         'Step' -> step change,
+#                                                anything else -> linear ramp
+#    Involved_Scenarios                          scenarios the row applies to
+#
+#  Involved_First_Sets_in_Osemosys is IGNORED for SECONDARY rows: the members
+#  are taken from RE_Techs / NonRE_Techs.
+#
+#  Sum_To_Value SEMANTICS
+#  ----------------------
+#    blank / '-' / 'SUM' / 'AUTO'  -> CONSERVE_SUM (default). The invariant is
+#        the DYNAMIC sum of every member listed in RE_Techs + NonRE_Techs, read
+#        from the already perturbed values at each (region, year). Whatever the
+#        gaining group takes is removed from the losing group, so the total is
+#        untouched. This is the mass-conserving modal-shift behaviour.
+#    a number (e.g. 1.0)           -> FIXED_TOTAL. Same as above but the two
+#        groups are forced to sum to that constant instead of to their own sum.
+#    'MIRROR'                      -> the losing group is multiplied by (2 - m):
+#        +20% on the gainers becomes -20% on the losers. The total is NOT
+#        conserved unless the two groups happen to be equal in size.
+#    'INVERSE'                     -> the losing group is multiplied by (1 / m).
+#        The total is NOT conserved.
+#    'SHARE'                       -> Min_Value / Max_Value stop being multipliers
+#        and become the TARGET SHARE of the gaining group, as a fraction of the
+#        listed members only (RE_Techs + NonRE_Techs), reached at the last model
+#        year. The losing group takes the remainder, so the two shares sum to 1
+#        by construction and the total is conserved. Use this when the quantity
+#        you actually want to steer is the split itself -- e.g. "public transport
+#        rises from today's 45% to somewhere between 55% and 70% by 2055" ->
+#        Min_Value=0.55, Max_Value=0.70. Far easier to interpret in an RDM
+#        experiment than a multiplier on demand.
+#
+#  MECHANICS
+#  ---------
+#  For every (parameter, second set, region, year):
+#
+#      frac(y)   = 0.0 before Initial_Year_of_Uncertainty, then a linear ramp
+#                  0 -> 1 to the last model year (or 1.0 immediately when
+#                  X_Mathematical_Type='Step')
+#      m(y)      = 1 + (m_final - 1) * frac(y)        [multiplier modes]
+#      s(y)      = s_now + (s_target - s_now) * frac(y)          [SHARE mode]
+#      S_up      = sum of the CURRENT (already perturbed) values of RE_Techs
+#      S_down    = sum of the CURRENT (already perturbed) values of NonRE_Techs
+#      S_target  = S_up + S_down          (CONSERVE_SUM)   or the fixed number
+#      S_up_new  = S_up * m(y)                       [multiplier modes]
+#                  or s(y) * (S_up + S_down)         [SHARE mode]
+#      f_down    = (S_target - S_up_new) / S_down
+#
+#  Each member is then scaled by its group factor, so the composition WITHIN
+#  each group is preserved and only the split BETWEEN the groups moves. The
+#  reallocation sits on top of the existing perturbation instead of replacing
+#  it, which is why it must run after PART 3.
+#
+#  Because both factors are uniform across their group, they are also exactly
+#  what a SECONDARY_DEP follower needs: the pair (f_up, f_down) is recorded per
+#  (scenario, future, region, year) and replayed onto the follower's members.
+#  Followers are therefore mode-agnostic: they inherit FACTORS, never the mode,
+#  so SHARE works for them exactly like MIRROR or CONSERVE_SUM and needs no
+#  extra configuration on the follower row.
+#
+#  If the gaining group would consume more than the whole target, the losing
+#  group is clamped at zero (demands can never go negative) and the gaining
+#  group is capped at S_target so the invariant still holds. Such clamps are
+#  reported once per row.
+#
+############################################################################################################################################################################################################
+
+SECONDARY_FLAG = 'SECONDARY'
+SECONDARY_DEP_FLAG = 'SECONDARY_DEP'
+SECONDARY_ALL_FLAGS = (SECONDARY_FLAG, SECONDARY_DEP_FLAG)
+
+# Sum_To_Value tokens that mean "conserve the group's own dynamic sum".
+_SECONDARY_DYNAMIC_TOKENS = ('', '-', 'NAN', 'NONE', 'N.A.', 'SUM', 'AUTO', 'TOTAL', 'DYNAMIC')
+
+
+def parse_secondary_balance_mode(raw_cell):
+    """Interpret the Sum_To_Value cell of a SECONDARY row.
+
+    Returns
+    -------
+    (mode, fixed_total) where mode is one of
+        'CONSERVE_SUM' | 'FIXED_TOTAL' | 'MIRROR' | 'INVERSE'
+    and fixed_total is a float only for 'FIXED_TOTAL' (None otherwise).
+    """
+    token = '' if raw_cell is None else str(raw_cell).strip().upper()
+    if token in _SECONDARY_DYNAMIC_TOKENS:
+        return 'CONSERVE_SUM', None
+    if token in ('MIRROR', 'SYMMETRIC', 'SYMMETRICAL'):
+        return 'MIRROR', None
+    if token in ('INVERSE', 'RECIPROCAL'):
+        return 'INVERSE', None
+    if token in ('SHARE', 'SHARES', 'SHARE_TARGET'):
+        return 'SHARE', None
+    try:
+        return 'FIXED_TOTAL', float(token)
+    except (TypeError, ValueError):
+        return 'CONSERVE_SUM', None
+
+
+def secondary_year_fraction(year, initial_year, last_year, is_step):
+    """How far along the transition a given year sits, on a 0 -> 1 scale.
+
+    0.0 before `initial_year` (nothing moves). From `initial_year` the value
+    either jumps straight to 1.0 (is_step=True, matching X_Mathematical_Type=
+    'Step') or ramps linearly to 1.0 at `last_year` -- the
+    Final_Value_Multiplicative convention used everywhere else in the pipeline.
+    A ramp is the default because a discontinuous jump in demand is rarely a
+    plausible future.
+
+    Every balancing mode shares this profile; only what gets interpolated
+    differs (a multiplier for MIRROR/CONSERVE_SUM/..., a share for SHARE).
+    """
+    if initial_year is not None and year < initial_year:
+        return 0.0
+    if is_step:
+        return 1.0
+    if initial_year is None or last_year is None or last_year <= initial_year:
+        return 1.0
+    if year >= last_year:
+        return 1.0
+    return float(year - initial_year) / float(last_year - initial_year)
+
+
+def secondary_year_multiplier(year, initial_year, last_year, m_final, is_step):
+    """Multiplier applied to the gaining group in a given year (1.0 -> m_final)."""
+    frac = secondary_year_fraction(year, initial_year, last_year, is_step)
+    return 1.0 + (m_final - 1.0) * frac
+
+
+def resolve_member_key(parameter, pdata, member_names, df_params_sets_vari, sets_structure):
+    """Find the column of `pdata` that holds the technology/commodity names.
+
+    The first set of a parameter is NOT always TECHNOLOGY: AccumulatedAnnualDemand
+    is keyed by COMMODITY ('f'), while UDCMultiplierActivity is keyed by
+    TECHNOLOGY ('t'). The structure sheets are consulted first; if that lookup
+    fails (or the resolved key is absent from the data), we fall back to scanning
+    every set column for one that actually contains the listed members, so a
+    mis-declared parameter cannot silently write to the wrong dimension.
+    """
+    resolved = None
+    try:
+        set1_name = df_params_sets_vari.loc['Set1', parameter]
+        resolved = sets_structure['initial'][sets_structure['set'].index(set1_name)]
+    except (KeyError, ValueError, TypeError):
+        resolved = None
+    if resolved is not None and resolved in pdata:
+        return resolved
+
+    wanted = set(str(x) for x in member_names)
+    for candidate in pdata.keys():
+        if candidate in ('value', 'y', 'r'):
+            continue
+        try:
+            if wanted & set(str(x) for x in pdata[candidate]):
+                return candidate
+        except TypeError:
+            continue
+    return None
+
+
+def read_secondary_row(x_num, row_info, is_follower):
+    """Validate a SECONDARY / SECONDARY_DEP row and return its configuration.
+
+    Returns a dict, or None when the row is unusable (the reason is printed).
+    """
+    tag = 'SECONDARY_DEP' if is_follower else 'SECONDARY'
+
+    up_group = [t for t in (row_info.get('RE_Techs') or []) if t and t != '-']
+    down_group = [t for t in (row_info.get('NonRE_Techs') or []) if t and t != '-']
+    if not up_group or not down_group:
+        print(f'    {tag} [X_Num={x_num}]: SKIPPED - both RE_Techs (gaining group) and '
+              f'NonRE_Techs (losing group) must be populated.')
+        return None
+    overlap = set(up_group) & set(down_group)
+    if overlap:
+        print(f'    {tag} [X_Num={x_num}]: SKIPPED - {sorted(overlap)} appear in BOTH '
+              f'RE_Techs and NonRE_Techs; a member cannot gain and lose at the same time.')
+        return None
+
+    params = [p for p in (row_info.get('Exact_Parameters_Involved_in_Osemosys') or [])
+              if p and p != '-']
+    if not params:
+        print(f'    {tag} [X_Num={x_num}]: SKIPPED - '
+              f'Exact_Parameters_Involved_in_Osemosys is empty.')
+        return None
+
+    second_sets = [c for c in (row_info.get('Involved_Second_Sets_for_RE_and_NonRE_Tech') or [])
+                   if c and c != '-']
+    if not second_sets:
+        second_sets = [None]
+
+    cfg = {
+        'tag': tag,
+        'up_group': up_group,
+        'down_group': down_group,
+        'params': params,
+        'second_sets': second_sets,
+        'involved_scen': [str(sc).strip() for sc in (row_info.get('Involved_Scenarios') or [])
+                          if str(sc).strip() and str(sc).strip() != '-'],
+    }
+
+    if is_follower:
+        # Everything else is inherited from the primary.
+        return cfg
+
+    values_per_future = row_info.get('Values')
+    if not values_per_future:
+        print(f'    {tag} [X_Num={x_num}]: SKIPPED - no LHS draws were stored for this row. '
+              f'Check X_Mathematical_Type (use e.g. Time_Series or Step).')
+        return None
+
+    try:
+        initial_year_int = int(row_info.get('Initial_Year_of_Uncertainty'))
+    except (TypeError, ValueError):
+        initial_year_int = None
+
+    balance_mode, fixed_total = parse_secondary_balance_mode(
+        row_info.get('Sum_To_Value_Raw', row_info.get('Sum_To_Value')))
+
+    # The master variable rescales ordinary perturbations in PART 3. A SECONDARY
+    # row reads its RAW draw (a share target under SHARE mode, a multiplier
+    # otherwise), where a master rescaling would be meaningless. Say so loudly
+    # instead of silently ignoring the column.
+    _infl = str(row_info.get('Master_Influence', 'NO')).strip().upper()
+    if _infl in ('MASTER', 'DIRECT', 'INDIRECT'):
+        print(f'    {tag} [X_Num={x_num}]: WARNING - Master_Influence={_infl} is IGNORED on '
+              f'SECONDARY rows; the raw Min_Value/Max_Value draw is used. Clear the cell to '
+              f'silence this.')
+
+    if balance_mode == 'SHARE':
+        _bad = [v for v in values_per_future
+                if isinstance(v, (int, float)) and (v < 0.0 or v > 1.0)]
+        if _bad:
+            print(f'    {tag} [X_Num={x_num}]: WARNING - Sum_To_Value=SHARE means Min_Value/'
+                  f'Max_Value are TARGET SHARES and must sit in [0, 1], but {len(_bad)} sampled '
+                  f'value(s) fall outside it (e.g. {_bad[0]}). They will be clamped.')
+
+    cfg.update({
+        'values_per_future': values_per_future,
+        'initial_year': initial_year_int,
+        'is_step': str(row_info.get('Math_Type', '')).strip() in ('Step', 'Constant'),
+        'balance_mode': balance_mode,
+        'fixed_total': fixed_total,
+    })
+    return cfg
+
+
+def apply_secondary_reallocation(inherited_scenarios, scenario_list, all_futures,
+                                 experiment_dictionary, df_params_sets_vari,
+                                 dict_sets_structure, time_range_vector, log_dir=None):
+    """Apply every SECONDARY row of the Uncertainty_Table, plus its followers.
+
+    Runs after PART 3, so the values it reads are the ones the ordinary
+    perturbations already produced. See the header block above for the full
+    description of the interface columns, the balancing modes and the
+    SECONDARY_DEP follower rows.
+
+    Returns
+    -------
+    list of (x_num, scenario, future, parameter, second_set, region, year,
+             member, group, old, new) tuples
+    """
+    # ------------------------------------------------------------- inventory
+    # Printed unconditionally so a row that never fires is obvious from the log
+    # rather than from an empty output file three steps downstream.
+    _flag_of = {xn: str(experiment_dictionary[xn].get('Dependency_Flag', 'NO')).strip().upper()
+                for xn in sorted(experiment_dictionary.keys())}
+    _sec_rows = {xn: fl for xn, fl in _flag_of.items() if fl in SECONDARY_ALL_FLAGS}
+    print(f'    SECONDARY: scanned {len(_flag_of)} Uncertainty_Table row(s); '
+          f'{len(_sec_rows)} carry a SECONDARY flag.')
+    if _sec_rows:
+        for xn, fl in _sec_rows.items():
+            _ri = experiment_dictionary[xn]
+            print(f'      X_Num={xn}: {fl} | param={_ri.get("Exact_Parameters_Involved_in_Osemosys")} '
+                  f'| Sum_To_Value_Raw={_ri.get("Sum_To_Value_Raw")!r} '
+                  f'| Math_Type={_ri.get("Math_Type")!r} '
+                  f'| Values stored={"YES" if _ri.get("Values") else "NO"} '
+                  f'| scenarios={_ri.get("Involved_Scenarios")} '
+                  f'| RE={len(_ri.get("RE_Techs") or [])} NonRE={len(_ri.get("NonRE_Techs") or [])}')
+    else:
+        print(f'      Distinct Dependency values seen: {sorted(set(_flag_of.values()))}')
+        print(f'      -> No row reached the experiment with Dependency=SECONDARY. Check the '
+              f'spelling of the Dependency cell in Interface_RDM.xlsx.')
+
+    corrections = []
+    n_rows_active = 0
+    last_year_default = None
+    if time_range_vector:
+        try:
+            last_year_default = int(time_range_vector[-1])
+        except (TypeError, ValueError):
+            last_year_default = None
+
+    def run_row(x_num, cfg, factors_in, factors_out, primary_initial_year=None):
+        """Walk the model data for one row.
+
+        factors_in  -- None for a primary (it computes its own factors);
+                       for a follower, the {(scen, fut, region, year): (f_up, f_down)}
+                       map recorded by its primary.
+        factors_out -- dict the primary fills in for its followers (None for a follower).
+        """
+        is_follower = factors_in is not None
+        stats = {'clamped': 0, 'missing_second': 0, 'no_factor': 0, 'conflicts': 0}
+
+        for scen in scenario_list:
+            if scen not in inherited_scenarios:
+                continue
+            if cfg['involved_scen'] and str(scen) not in cfg['involved_scen']:
+                continue
+            sets_structure = dict_sets_structure.get(scen) if dict_sets_structure else None
+
+            for fut in all_futures:
+                if fut not in inherited_scenarios[scen]:
+                    continue
+
+                m_final = None
+                if not is_follower:
+                    # Future f (1-based) maps to LHS draw index f-1, the same
+                    # convention used by fut_id in PART 3.
+                    try:
+                        m_final = float(cfg['values_per_future'][fut - 1])
+                    except (IndexError, TypeError, ValueError):
+                        continue
+                    if m_final != m_final:   # NaN is not an exception
+                        continue
+
+                scen_data = inherited_scenarios[scen][fut]
+
+                for parameter in cfg['params']:
+                    pdata = scen_data.get(parameter)
+                    if pdata is None or not pdata.get('value'):
+                        continue
+
+                    member_key = resolve_member_key(
+                        parameter, pdata, cfg['up_group'] + cfg['down_group'],
+                        df_params_sets_vari, sets_structure)
+                    if member_key is None:
+                        if fut == all_futures[0]:
+                            print(f'    {cfg["tag"]} WARNING [X_Num={x_num}]: could not locate the '
+                                  f'technology/commodity column of {parameter} in scenario {scen!r}; '
+                                  f'skipping this parameter.')
+                        continue
+
+                    has_region = 'r' in pdata
+                    n_entries = len(pdata['value'])
+
+                    for second_set in cfg['second_sets']:
+                        # Locate the column carrying the second-set filter. As in
+                        # fix_re_nonre_share_per_row, a declared-but-missing second
+                        # set is a hard skip: running unfiltered could reallocate
+                        # rows that belong to a different group entirely.
+                        second_key = None
+                        if second_set is not None:
+                            for candidate in pdata.keys():
+                                if candidate in ('value', 'y', 'r', member_key):
+                                    continue
+                                try:
+                                    if second_set in [str(v) for v in pdata[candidate]]:
+                                        second_key = candidate
+                                        break
+                                except TypeError:
+                                    continue
+                            if second_key is None:
+                                stats['missing_second'] += 1
+                                continue
+
+                        # (region, year) -> {member: [row indices]}
+                        grouped = {}
+                        for i in range(n_entries):
+                            member = str(pdata[member_key][i])
+                            if member not in cfg['up_group'] and member not in cfg['down_group']:
+                                continue
+                            if second_key is not None and str(pdata[second_key][i]) != second_set:
+                                continue
+                            region = str(pdata['r'][i]) if has_region else ''
+                            try:
+                                year = int(pdata['y'][i])
+                            except (TypeError, ValueError):
+                                continue
+                            if not is_follower and cfg['initial_year'] is not None \
+                                    and year < cfg['initial_year']:
+                                continue
+                            grouped.setdefault((region, year), {}).setdefault(member, []).append(i)
+
+                        for (region, year), members in sorted(grouped.items()):
+                            up_idx, down_idx = [], []
+                            for member, idx_list in members.items():
+                                if member in cfg['up_group']:
+                                    up_idx.extend(idx_list)
+                                else:
+                                    down_idx.extend(idx_list)
+
+                            if is_follower:
+                                # Replay the primary's factors. A follower does not
+                                # re-balance: it only multiplies, so it does not need
+                                # both groups to be present at this (region, year).
+                                pair = factors_in.get((scen, fut, region, year))
+                                if pair is None:
+                                    # Years before the primary's onset carry no factor
+                                    # BY DESIGN; only report gaps after that point.
+                                    if primary_initial_year is None or year >= primary_initial_year:
+                                        stats['no_factor'] += 1
+                                    continue
+                                factor_up, factor_down = pair
+                            else:
+                                if not up_idx or not down_idx:
+                                    continue
+                                frac = secondary_year_fraction(
+                                    year, cfg['initial_year'], last_year_default,
+                                    cfg['is_step'])
+                                if frac <= 0.0:
+                                    # Identity year (typically the onset year of a ramp).
+                                    # Record it anyway so followers see a factor rather
+                                    # than a gap, and report nothing.
+                                    if factors_out is not None:
+                                        factors_out.setdefault((scen, fut, region, year), (1.0, 1.0))
+                                    continue
+                                m_year = 1.0 + (m_final - 1.0) * frac
+
+                                sum_up = sum(float(pdata['value'][i]) for i in up_idx)
+                                sum_down = sum(float(pdata['value'][i]) for i in down_idx)
+
+                                if cfg['balance_mode'] == 'SHARE':
+                                    # Min_Value/Max_Value are the TARGET SHARE of the
+                                    # gaining group, as a fraction of the listed members.
+                                    # The group's share is walked from wherever the other
+                                    # perturbations left it toward that target, so the
+                                    # last model year lands exactly on the sampled share
+                                    # and the total is conserved by construction.
+                                    total = sum_up + sum_down
+                                    if total <= 0.0 or sum_up == 0.0 or sum_down == 0.0:
+                                        continue
+                                    s_target = m_final
+                                    if s_target < 0.0 or s_target > 1.0:
+                                        s_target = min(max(s_target, 0.0), 1.0)
+                                        stats['clamped'] += 1
+                                    s_now = sum_up / total
+                                    s_year = s_now + (s_target - s_now) * frac
+                                    factor_up = (s_year * total) / sum_up
+                                    factor_down = ((1.0 - s_year) * total) / sum_down
+                                elif cfg['balance_mode'] in ('MIRROR', 'INVERSE'):
+                                    factor_up = m_year
+                                    if cfg['balance_mode'] == 'MIRROR':
+                                        factor_down = 2.0 - m_year
+                                    else:
+                                        factor_down = (1.0 / m_year) if m_year != 0 else 0.0
+                                    if factor_down < 0.0:
+                                        factor_down = 0.0
+                                        stats['clamped'] += 1
+                                else:
+                                    if sum_up == 0.0 or sum_down == 0.0:
+                                        # Nothing to move, or nowhere to move it from.
+                                        continue
+                                    target = (sum_up + sum_down) \
+                                        if cfg['balance_mode'] == 'CONSERVE_SUM' \
+                                        else float(cfg['fixed_total'])
+                                    sum_up_new = sum_up * m_year
+                                    if sum_up_new > target:
+                                        # The gaining group cannot swallow more than the
+                                        # whole target: cap it and empty the losing group
+                                        # rather than writing negative values.
+                                        sum_up_new = target
+                                        stats['clamped'] += 1
+                                    factor_up = sum_up_new / sum_up
+                                    factor_down = (target - sum_up_new) / sum_down
+                                    if factor_down < 0.0:
+                                        factor_down = 0.0
+
+                                if factors_out is not None:
+                                    key = (scen, fut, region, year)
+                                    prev = factors_out.get(key)
+                                    if prev is None:
+                                        factors_out[key] = (factor_up, factor_down)
+                                    elif abs(prev[0] - factor_up) > 1e-9 \
+                                            or abs(prev[1] - factor_down) > 1e-9:
+                                        # Several parameters / second sets on one primary
+                                        # produced different factors for the same
+                                        # (region, year). Followers can only replay one
+                                        # pair, so the FIRST is kept.
+                                        stats['conflicts'] += 1
+
+                            for group_name, idx_list, factor in (('up', up_idx, factor_up),
+                                                                 ('down', down_idx, factor_down)):
+                                if abs(factor - 1.0) < 1e-12:
+                                    continue
+                                for i in idx_list:
+                                    old = float(pdata['value'][i])
+                                    new = round(old * factor, 10)
+                                    if abs(old - new) > 1e-12:
+                                        pdata['value'][i] = new
+                                        corrections.append((x_num, scen, fut, parameter,
+                                                            second_set if second_set is not None else '-',
+                                                            region, year, str(pdata[member_key][i]),
+                                                            group_name, old, new))
+        return stats
+
+    def report(x_num, cfg, stats):
+        tag = cfg['tag']
+        if stats['missing_second']:
+            print(f'    {tag} WARNING [X_Num={x_num}]: a declared second set was absent from the '
+                  f'data in {stats["missing_second"]} (scenario, future, parameter) case(s); those '
+                  f'groups were left untouched.')
+        if stats['clamped']:
+            print(f'    {tag} WARNING [X_Num={x_num}]: the losing group was clamped at zero in '
+                  f'{stats["clamped"]} (region, year) case(s) - the sampled multiplier exceeds what '
+                  f'the group can give up. Consider lowering Max_Value.')
+        if stats['no_factor']:
+            print(f'    {tag} WARNING [X_Num={x_num}]: the primary produced no factor for '
+                  f'{stats["no_factor"]} (region, year) case(s), usually years before its '
+                  f'Initial_Year_of_Uncertainty. Those entries were left untouched.')
+        if stats['conflicts']:
+            print(f'    {tag} WARNING [X_Num={x_num}]: this primary produced conflicting factors '
+                  f'for {stats["conflicts"]} (region, year) case(s) across its parameters/second '
+                  f'sets. Followers replay the FIRST pair; split the row if that is not intended.')
+
+    # ------------------------------------------------------------------ rows
+    # Sorted by X_Num so a SECONDARY_DEP row can attach to the SECONDARY row
+    # immediately above it. The chain must be contiguous, exactly like the
+    # YES_*/DEP chains handled in PART 3.
+    primary_factors = None
+    primary_xnum = None
+    primary_initial_year = None
+
+    for x_num in sorted(experiment_dictionary.keys()):
+        row_info = experiment_dictionary[x_num]
+        flag = str(row_info.get('Dependency_Flag', 'NO')).strip().upper()
+
+        if flag == SECONDARY_FLAG:
+            cfg = read_secondary_row(x_num, row_info, is_follower=False)
+            if cfg is None:
+                primary_factors, primary_xnum, primary_initial_year = None, None, None
+                continue
+            n_rows_active += 1
+            _total_txt = f' (total={cfg["fixed_total"]})' if cfg['balance_mode'] == 'FIXED_TOTAL' else ''
+            if cfg['balance_mode'] == 'SHARE':
+                _vals = [v for v in cfg['values_per_future'] if isinstance(v, (int, float))]
+                if _vals:
+                    _total_txt = f' (target share {min(_vals):.4f}..{max(_vals):.4f})'
+            print(f'    SECONDARY [X_Num={x_num}]: params={cfg["params"]}, '
+                  f'gaining={cfg["up_group"]}, losing={cfg["down_group"]}, '
+                  f'second_sets={cfg["second_sets"]!r}, balance={cfg["balance_mode"]}{_total_txt}, '
+                  f'from_year={cfg["initial_year"]}, profile={"step" if cfg["is_step"] else "ramp"}')
+            factors = {}
+            stats = run_row(x_num, cfg, factors_in=None, factors_out=factors)
+            report(x_num, cfg, stats)
+            primary_factors, primary_xnum = factors, x_num
+            primary_initial_year = cfg['initial_year']
+
+        elif flag == SECONDARY_DEP_FLAG:
+            if primary_factors is None:
+                print(f'    SECONDARY_DEP [X_Num={x_num}]: SKIPPED - no SECONDARY row directly '
+                      f'above it. A follower must sit immediately below its primary (only other '
+                      f'SECONDARY_DEP rows may come between).')
+                continue
+            cfg = read_secondary_row(x_num, row_info, is_follower=True)
+            if cfg is None:
+                continue
+            n_rows_active += 1
+            print(f'    SECONDARY_DEP [X_Num={x_num}]: follows X_Num={primary_xnum} | '
+                  f'params={cfg["params"]}, gaining={cfg["up_group"]}, '
+                  f'losing={cfg["down_group"]}, second_sets={cfg["second_sets"]!r}')
+            stats = run_row(x_num, cfg, factors_in=primary_factors, factors_out=None,
+                            primary_initial_year=primary_initial_year)
+            report(x_num, cfg, stats)
+
+        else:
+            # Any other row ends the chain.
+            primary_factors, primary_xnum, primary_initial_year = None, None, None
+
+    if log_dir and corrections:
+        os.makedirs(log_dir, exist_ok=True)
+        log_path = os.path.join(log_dir, 'secondary_reallocation.log')
+        with open(log_path, 'w') as fh:
+            fh.write('x_num,scenario,future,parameter,second_set,region,year,member,group,old,new\n')
+            for row in corrections:
+                fh.write(','.join(str(x) for x in row) + '\n')
+
+    if n_rows_active == 0:
+        print('    SECONDARY: no rows use Dependency=SECONDARY.')
+    elif corrections:
+        print(f'    SECONDARY: applied {len(corrections)} reallocation(s) across all futures.')
+    else:
+        print('    SECONDARY: no reallocations applied (check the sampled range and Initial_Year).')
+
+    return corrections
+
+####
 def set_first_list( Executed_Scenario ):
     #
     # Get the directory of the current script
@@ -1489,6 +2646,8 @@ if __name__ == '__main__':
         this_future_X_change_direction = [] # up or down
         this_future_X_change = [] # this is relative to baseline
         this_future_X_param = [] # this is NOT relative to baseline
+        this_future_X_intermediate = [] # TWO-ANCHOR: sampled multiplier at the intermediate year (None if row not two-anchor)
+        this_future_X_start_year_list = [] # <<< MOVING YEAR: per-future sampled onset year
         this_future_X_change_direction_year = [] # up or down
         this_future_X_change_year = [] # this is relative to baseline
         this_future_X_param_year = [] # this is NOT relative to baseline
@@ -1514,6 +2673,23 @@ if __name__ == '__main__':
             Exact_Parameters_Involved_in_Osemosys = str( uncertainty_table.loc[ p ,'Exact_Parameters_Involved_in_Osemosys'] ).replace(' ','').split(';')
             Exact_X = str( uncertainty_table.loc[ p ,'X_Plain_English_Description'] )
             Initial_Year_of_Uncertainty_EP = int( uncertainty_table.loc[ p ,'Initial_Year_of_Uncertainty'] )
+
+            # <<< MOVING YEAR: optional 2nd anchor year. If 'Initial_Year_2' is a real
+            # year, the START year is SAMPLED per future in [Initial_Year, Initial_Year_2].
+            Initial_Year_2_EP = None
+            if 'Initial_Year_2' in uncertainty_table.columns:
+                _iy2_raw = uncertainty_table.loc[p, 'Initial_Year_2']
+                if str(_iy2_raw).strip() not in _EMPTY_CELL:
+                    Initial_Year_2_EP = int(float(_iy2_raw))
+                    if Initial_Year_2_EP < Initial_Year_of_Uncertainty_EP:
+                        Initial_Year_of_Uncertainty_EP, Initial_Year_2_EP = Initial_Year_2_EP, Initial_Year_of_Uncertainty_EP
+
+            # <<< MASTER VARIABLE: read influence flag (MASTER / DIRECT / INDIRECT / NO).
+            Master_Influence_Flag = 'NO'
+            if 'Master_Influence' in uncertainty_table.columns:
+                _mi_raw = str(uncertainty_table.loc[p, 'Master_Influence']).strip().upper()
+                if _mi_raw in ('MASTER', 'DIRECT', 'INDIRECT'):
+                    Master_Influence_Flag = _mi_raw
             # Emssion_year_0 = str( uncertainty_table.loc[ p ,'Emssion_year_0'] )
 
             # Read Dependency column (for complementary dependencies between consecutive rows)
@@ -1522,6 +2698,9 @@ if __name__ == '__main__':
             #   DEP       – this row is the dependent (its values are computed from the previous YES_* row)
             #   YES_ADD   – this row is the primary; next row (DEP) uses additive dependency
             #   YES_PROP  – this row is the primary; next row (DEP) uses proportional dependency
+            #   YES_PROP_ELASTIC – primary; next row (DEP) uses proportional dependency
+            #                      scaled by an LHS draw in the DEP row's [Min,Max]:
+            #                      new_dep = baseline_dep * (new_pri/baseline_pri) * scale
             #   YES_ELAST – this row is the primary; next row (DEP) uses elastic dependency
             # YES and SI are kept as aliases for YES_ADD for backward compatibility
             try:
@@ -1534,14 +2713,76 @@ if __name__ == '__main__':
             if Dependency_Flag in ['YES', 'SI']:
                 Dependency_Flag = 'YES_ADD'
 
-            VALID_DEP_FLAGS = ['NO', 'DEP', 'YES_ADD', 'YES_PROP', 'YES_ELAST']
+            # <<< YES_OFF: per-row zeroing offset, in YEARS, RELATIVE to the year the
+            # primary switches off (Y). The dependent is zeroed from year Y + offset.
+            #   -1 -> one year EARLIER than the primary  (dep dies in the primary's last active year)
+            #    0 -> the SAME year as the primary
+            #   +1 -> one year LATER than the primary
+            # Read from the DEP row. Blank / missing column -> 0.
+            Dep_Offset_Years_EP = 0
+            if DEP_OFFSET_COL in uncertainty_table.columns:
+                _off_raw = uncertainty_table.loc[p, DEP_OFFSET_COL]
+                if str(_off_raw).strip() not in _EMPTY_CELL:
+                    try:
+                        Dep_Offset_Years_EP = int(float(_off_raw))
+                    except (TypeError, ValueError):
+                        if n == 0:
+                            print(f"WARNING: Row X_Num={uncertainty_table.loc[p, 'X_Num']} has non-numeric "
+                                  f"{DEP_OFFSET_COL}='{_off_raw}'. Defaulting to 0.")
+                        Dep_Offset_Years_EP = 0
+
+            # <<< RAMP_PLATEAU: optional inversion of the target-year draw. The year and
+            # the multiplier share one hypercube draw, so by default a LATE target year
+            # pairs with a HIGH multiplier. Set Invert_Year_Draw='YES' to flip that and
+            # get the fast+high / slow+low pairing instead.
+            _invert_year_draw = False
+            if INVERT_YEAR_COL in uncertainty_table.columns:
+                if str(uncertainty_table.loc[p, INVERT_YEAR_COL]).strip().upper() in (
+                        'YES', 'Y', 'TRUE', '1', 'SI'):
+                    _invert_year_draw = True
+
+            # <<< RAMP_PLATEAU: read-time validation. These are configuration mistakes
+            # that would otherwise fail silently (a flat row, or every future on one year).
+            # <<< RAMP_PLATEAU / EXP_PLATEAU: both share the same interface contract
+            # (Initial_Value_Multiplicative; sampled target year via Initial_Year_2; ramp
+            # START via Intermediate_Year_of_Uncertainty), so both get the same read-time
+            # validation. Messages name the actual math_type.
+            if math_type in ('Ramp_Plateau', 'Exp_Plateau') and n == 0:
+                _rp_id = uncertainty_table.loc[p, 'X_Num']
+                if Explored_Parameter_of_X != 'Initial_Value_Multiplicative':
+                    print(f"WARNING: Row X_Num={_rp_id} is {math_type} but "
+                          f"Explored_Parameter_of_X='{Explored_Parameter_of_X}'. "
+                          f"{math_type} always reads Min/Max as a multiplier on the "
+                          f"baseline of the sampled target year; use "
+                          f"'Initial_Value_Multiplicative'.")
+                if Initial_Year_2_EP is None:
+                    print(f"WARNING: Row X_Num={_rp_id} is {math_type} but "
+                          f"Initial_Year_2 is blank, so the target year is FIXED at "
+                          f"{Initial_Year_of_Uncertainty_EP} in every future.")
+                _rp_start = (uncertainty_table.loc[p, 'Intermediate_Year_of_Uncertainty']
+                             if 'Intermediate_Year_of_Uncertainty'
+                             in uncertainty_table.columns else None)
+                if _rp_start is None or str(_rp_start).strip() in _EMPTY_CELL:
+                    print(f"WARNING: Row X_Num={_rp_id} is {math_type} but "
+                          f"Intermediate_Year_of_Uncertainty (the RAMP START year) is "
+                          f"blank. The ramp will start at the first model year.")
+                elif int(float(_rp_start)) >= int(Initial_Year_of_Uncertainty_EP):
+                    print(f"WARNING: Row X_Num={_rp_id} is {math_type} but the ramp "
+                          f"start ({int(float(_rp_start))}) is not before the earliest "
+                          f"target year ({Initial_Year_of_Uncertainty_EP}); the row "
+                          f"will behave as a step.")
+
+            # <<< SECONDARY: a post-processing reallocation row. It perturbs nothing on its
+            # own and is neither a primary nor a dependent, so it never joins a YES_*/DEP chain.
+            VALID_DEP_FLAGS = ['NO', 'DEP', 'YES_ADD', 'YES_PROP', 'YES_PROP_ELASTIC', 'YES_ELAST', 'YES_OFF',
+                               SECONDARY_FLAG, SECONDARY_DEP_FLAG]
             if Dependency_Flag not in VALID_DEP_FLAGS and n == 0:
                 print(f"WARNING: Row X_Num={uncertainty_table.loc[p, 'X_Num']} has invalid Dependency='{Dependency_Flag}'. Defaulting to NO. Valid: {VALID_DEP_FLAGS}")
                 Dependency_Flag = 'NO'
 
             # Validate Dependency configuration
             # Note: Row 0 CAN have Dependency=YES_* (it means row 1 depends on row 0)
-            if p == P-1 and Dependency_Flag in ['YES_ADD', 'YES_PROP', 'YES_ELAST'] and n == 0:
+            if p == P-1 and Dependency_Flag in ['YES_ADD', 'YES_PROP', 'YES_PROP_ELASTIC', 'YES_ELAST', 'YES_OFF'] and n == 0:
                 # Only print warning once (when n == 0)
                 print(f"WARNING: Last row (X_Num={X_Num[-1]}) has Dependency={Dependency_Flag} but there's no next row to depend on it")
 
@@ -1555,10 +2796,10 @@ if __name__ == '__main__':
                 if prev_flag in ['YES', 'SI']:
                     prev_flag = 'YES_ADD'
                 # After a YES_* row, the next row must be DEP
-                if prev_flag in ['YES_ADD', 'YES_PROP', 'YES_ELAST'] and Dependency_Flag != 'DEP':
+                if prev_flag in ['YES_ADD', 'YES_PROP', 'YES_PROP_ELASTIC', 'YES_ELAST', 'YES_OFF'] and Dependency_Flag != 'DEP':
                     print(f"WARNING: Row X_Num={uncertainty_table.loc[p, 'X_Num']} should have Dependency=DEP (previous row has {prev_flag})")
                 # A DEP row must have a YES_* or another DEP before it (chain back to YES_*)
-                if Dependency_Flag == 'DEP' and prev_flag not in ['YES_ADD', 'YES_PROP', 'YES_ELAST', 'DEP']:
+                if Dependency_Flag == 'DEP' and prev_flag not in ['YES_ADD', 'YES_PROP', 'YES_PROP_ELASTIC', 'YES_ELAST', 'YES_OFF', 'DEP']:
                     print(f"WARNING: Row X_Num={uncertainty_table.loc[p, 'X_Num']} has Dependency=DEP but previous row has Dependency={prev_flag} (expected YES_* or DEP)")
 
             #
@@ -1574,8 +2815,21 @@ if __name__ == '__main__':
             this_min = uncertainty_table.loc[ p , 'Min_Value' ]
             this_max = uncertainty_table.loc[ p , 'Max_Value' ]
             #
-            this_loc = this_min
-            this_loc_scale = this_max - this_min
+            # <<< RANGE ORDER GUARD: a row entered with Min_Value > Max_Value yields a
+            # NEGATIVE scale, and scipy.stats.uniform.ppf then returns NaN for EVERY
+            # future -- a silent poisoning of this row's sampled target. Order the
+            # bounds (warning once) so the intended range is honoured. Correctly
+            # ordered rows are unaffected: _lo_v/_hi_v == this_min/this_max.
+            _lo_v = min(this_min, this_max)
+            _hi_v = max(this_min, this_max)
+            if _hi_v != this_max and n == 0:
+                print(f"WARNING: Row X_Num={uncertainty_table.loc[p, 'X_Num']} has "
+                      f"Min_Value ({this_min}) > Max_Value ({this_max}); bounds were "
+                      f"reversed so the range samples correctly (scipy.ppf would "
+                      f"otherwise return NaN for every future).")
+            this_loc = _lo_v
+            this_loc_scale = _hi_v - _lo_v
+
             
             #
             hyper_col_idx = col_idx[p]
@@ -1584,7 +2838,15 @@ if __name__ == '__main__':
             else:
                 evaluation_value_preliminary = 1
             #
-            evaluation_value = scipy.stats.uniform.ppf(evaluation_value_preliminary, this_loc, this_loc_scale)
+            # <<< DEGENERATE RANGE GUARD: scipy.stats.uniform.ppf returns NaN when
+            # scale == 0 (i.e. Min_Value == Max_Value). A NaN here silently poisons
+            # 'Values' for that row. Harmless for Shift rows (only the year is used),
+            # but fatal for YES_ELAST, where 'Values' IS the elasticity: every
+            # dependent value becomes NaN and the run dies downstream.
+            if this_loc_scale == 0:
+                evaluation_value = float(this_min)
+            else:
+                evaluation_value = scipy.stats.uniform.ppf(evaluation_value_preliminary, this_loc, this_loc_scale)
             #
             
             # this_min_year = uncertainty_table.loc[ p , 'Emis_min_year' ]
@@ -1626,17 +2888,20 @@ if __name__ == '__main__':
             #     #
 
             ######################################################################
-            # here, we program the direction dependencies:
-            # we modify the direction by changing this_loc and this_loc_scale:
-            # we apply the correction only if the original probability is incompatible
-            if evaluation_value > 1: # this approach serves for symmentrical or assymetrical experiments
-                this_loc_scale = 0.5*(this_max - this_min)
-            elif evaluation_value < 1: # this approach serves for symmentrical or assymetrical experiments
-                this_loc = this_min + 0.5*(this_max - this_min)
-                this_loc_scale = 0.5*(this_max - this_min)
-            #
-            evaluation_value = scipy.stats.uniform.ppf(evaluation_value_preliminary, this_loc, this_loc_scale)
-            evaluation_value = max(min(evaluation_value, this_max), this_min)
+            # SAMPLING FIX (removed re-centring block):
+            # A leftover unconditional remap here re-drew evaluation_value with a
+            # halved scale, pivoting on whether the first-pass value was above or
+            # below 1. Effect: symmetric ranges (e.g. 0.5-1.5) were compressed to
+            # the middle half (0.75-1.25) with the draw inverted, and ranges
+            # entirely above/below 1 (e.g. 0.5-1.0, -0.75--0.25) were folded into
+            # one half (0.75-1.0, -0.5--0.25), leaving half the specified
+            # uncertainty range unsampled. The first-pass plain-uniform draw at
+            # `evaluation_value = uniform.ppf(u, min, max-min)` above is the
+            # correct LHS mapping for ALL rows (single-anchor and two-anchor),
+            # so the remap and the two-anchor UNDO that compensated for it are
+            # both deleted. Only the range clamp is kept.
+            ######################################################################
+            evaluation_value = max(min(evaluation_value, _hi_v), _lo_v)   # <<< RANGE ORDER GUARD: clamp with ordered bounds
             #
             #######################################################################
             # NOTE: Dependency (YES_ADD/YES_PROP/YES_ELAST) is enforced at
@@ -1651,6 +2916,80 @@ if __name__ == '__main__':
                 this_future_X_change_direction.append('down')
             #
             this_future_X_change.append( evaluation_value )
+
+            # <<< MASTER VARIABLE: if this row is the MASTER, force a whole integer
+            # in [Min_Value, Max_Value] (e.g. 1..5), reusing this row's LHS draw.
+            if Master_Influence_Flag == 'MASTER':
+                _m_lo, _m_hi = int(this_min), int(this_max)
+                _m_int = _m_lo + int(math.floor(evaluation_value_preliminary * (_m_hi - _m_lo + 1)))
+                _m_int = max(_m_lo, min(_m_hi, _m_int))
+                this_future_X_change[-1] = _m_int
+
+            # <<< MOVING YEAR / LHS FIX: sample this future's onset from THIS ROW'S
+            # HYPERCUBE DRAW, not from random.randint.
+            # random.randint sits OUTSIDE the Latin Hypercube, so the onset year was
+            # never stratified: with a modest N the sampled years clumped and the ends
+            # of [Initial_Year, Initial_Year_2] could go unsampled entirely. Mapping the
+            # raw LHS draw u in [0,1) onto the INCLUSIVE integer range (floor mapping,
+            # identical to the MASTER variable above) inherits the hypercube's
+            # stratification, so the onset years spread evenly across the FULL range.
+            if Initial_Year_2_EP is not None:
+                _y_lo = int(Initial_Year_of_Uncertainty_EP)
+                _y_hi = int(Initial_Year_2_EP)
+                # Two-anchor rows: the onset must stay strictly before the intermediate
+                # anchor. Shrink the UPPER BOUND *before* the mapping -- clamping AFTER
+                # the draw (the old behaviour) piled every over-cap future onto the cap
+                # year instead of spreading them across the admissible range.
+                # <<< RAMP_PLATEAU / EXP_PLATEAU: this cap is a TWO-ANCHOR rule (the onset
+                # must precede the mid anchor). On a Ramp_Plateau/Exp_Plateau row the
+                # intermediate year is the ramp START and sits BEFORE the sampled range, so
+                # applying the cap would drive _y_hi below _y_lo and pin every future to one
+                # year. Skip the cap for both.
+                _im_y = uncertainty_table.loc[p, 'Intermediate_Year_of_Uncertainty'] if 'Intermediate_Year_of_Uncertainty' in uncertainty_table.columns else None
+                if (math_type not in ('Ramp_Plateau', 'Exp_Plateau') and _im_y is not None
+                        and str(_im_y).strip() not in _EMPTY_CELL):
+                    _y_hi = min(_y_hi, int(float(_im_y)) - 1)
+                if _y_hi < _y_lo:
+                    _y_hi = _y_lo
+                if hyper_col_idx != 'none':
+                    _u_year = float(evaluation_value_preliminary)
+                    if _invert_year_draw:
+                        _u_year = 1.0 - _u_year
+                    _y_int = _y_lo + int(math.floor(_u_year * (_y_hi - _y_lo + 1)))
+                    this_future_X_start_year = max(_y_lo, min(_y_hi, _y_int))
+                else:
+                    # Row carries no hypercube column -> no LHS draw exists for it.
+                    this_future_X_start_year = _y_lo
+                    if n == 0:
+                        print(f"WARNING: Row X_Num={uncertainty_table.loc[p, 'X_Num']} has Initial_Year_2 "
+                              f"but no hypercube column; onset fixed at {_y_lo} (no sampling).")
+            else:
+                this_future_X_start_year = Initial_Year_of_Uncertainty_EP
+            this_future_X_start_year_list.append(this_future_X_start_year)
+            #
+            # ===================== TWO-ANCHOR INTERMEDIATE DRAW =====================
+            # Sample the intermediate-year multiplier PLAIN-uniform over
+            # [Intermediate_Min, Intermediate_Max], reusing the SAME raw hypercube
+            # draw (evaluation_value_preliminary) so each future's 2030 and final
+            # points are correlated (coherent fan, lines do not cross). Plain-uniform
+            # (NOT the symmetric-around-1 remap above) so ranges entirely below 1
+            # (e.g. bpnt 2055) are preserved exactly.
+            _int_min = uncertainty_table.loc[p, 'Intermediate_Min'] if 'Intermediate_Min' in uncertainty_table.columns else None
+            _int_max = uncertainty_table.loc[p, 'Intermediate_Max'] if 'Intermediate_Max' in uncertainty_table.columns else None
+            # Robust guard: rows without a two-anchor spec carry placeholders such
+            # as '-', '', NaN, or 'n.a.'. Only activate when BOTH bounds are real
+            # numbers; otherwise append None (single-anchor behavior).
+            try:
+                if (_int_min is not None and _int_max is not None
+                        and str(_int_min).strip() not in ('', '-', 'nan', 'NaN', 'None', 'n.a.')
+                        and str(_int_max).strip() not in ('', '-', 'nan', 'NaN', 'None', 'n.a.')):
+                    this_future_X_intermediate.append(
+                        float(_int_min) + evaluation_value_preliminary * (float(_int_max) - float(_int_min)))
+                else:
+                    this_future_X_intermediate.append(None)
+            except (TypeError, ValueError):
+                this_future_X_intermediate.append(None)
+            # =======================================================================
             #
             this_future_X_param.append('n.a.')
             #
@@ -1696,14 +3035,24 @@ if __name__ == '__main__':
                     experiment_dictionary[ X_Num_unique[-1] ].update({ 'Exact_Parameters_Involved_in_Osemosys':Exact_Parameters_Involved_in_Osemosys })
                     
                     experiment_dictionary[ X_Num_unique[-1] ].update({ 'Initial_Year_of_Uncertainty':Initial_Year_of_Uncertainty_EP })
+                    experiment_dictionary[ X_Num_unique[-1] ].update({ 'Initial_Year_2':Initial_Year_2_EP })   # <<< MOVING YEAR
+                    experiment_dictionary[ X_Num_unique[-1] ].update({ 'Initial_Years':[0 for x in range( 1, N+1 ) ] })   # <<< MOVING YEAR
+                    experiment_dictionary[ X_Num_unique[-1] ].update({ 'Master_Influence':Master_Influence_Flag })   # <<< MASTER VARIABLE
                     # experiment_dictionary[ X_Num_unique[-1] ].update({ 'Emssion_year_0':Emssion_year_0 })
                     experiment_dictionary[ X_Num_unique[-1] ].update({ 'Dependency_Flag': Dependency_Flag })
+                    experiment_dictionary[ X_Num_unique[-1] ].update({ 'Dep_Offset_Years': Dep_Offset_Years_EP })   # <<< YES_OFF
+                    # <<< YES_PROP_ELASTIC / STEP-DEP: stash the row's declared Min/Max so the
+                    # dependency block (Step 3) can (a) read the DEP row's scalar/step range and
+                    # (b) read the PRIMARY row's range to place a Step-DEP level within [Min,Max].
+                    experiment_dictionary[ X_Num_unique[-1] ].update({ 'Min_Value': this_min })
+                    experiment_dictionary[ X_Num_unique[-1] ].update({ 'Max_Value': this_max })
                     # Optional RE/non-RE coupling columns (opt-in per row).
                     # Populated only when the row encodes a sum-to-constant
                     # constraint between renewable and non-renewable technologies.
                     re_techs_list = []
                     nonre_techs_list = []
                     sum_to_value = None
+                    sum_to_value_raw = None   # <<< SECONDARY: keeps keywords such as MIRROR/SUM
                     if 'RE_Techs' in uncertainty_table.columns:
                         raw = uncertainty_table.loc[p, 'RE_Techs']
                         if raw is not None and str(raw).strip() and str(raw).strip().lower() != 'nan':
@@ -1715,18 +3064,55 @@ if __name__ == '__main__':
                     if 'Sum_To_Value' in uncertainty_table.columns:
                         raw = uncertainty_table.loc[p, 'Sum_To_Value']
                         if raw is not None and str(raw).strip() and str(raw).strip().lower() != 'nan':
+                            # <<< SECONDARY: the untouched cell text is kept alongside the numeric
+                            # reading, because SECONDARY rows also accept the keywords
+                            # SUM / AUTO / MIRROR / INVERSE, which float() cannot represent.
+                            sum_to_value_raw = str(raw).strip()
                             try:
                                 sum_to_value = float(raw)
                             except (TypeError, ValueError):
                                 sum_to_value = None
+                    # <<< RE/NonRE SECOND-SET: dedicated column listing the second-set value(s)
+                    # (e.g. UDC = PWRREN) that define the sum-to-constant group. It is read ONLY
+                    # by fix_re_nonre_share_per_row, and is kept separate from
+                    # Involved_Second_Sets_in_Osemosys (which drives the perturbation itself),
+                    # so the RE/non-RE fix can be scoped independently of how the row is perturbed.
+                    re_nonre_second_sets = []
+                    if 'Involved_Second_Sets_for_RE_and_NonRE_Tech' in uncertainty_table.columns:
+                        raw = uncertainty_table.loc[p, 'Involved_Second_Sets_for_RE_and_NonRE_Tech']
+                        if raw is not None and str(raw).strip() and str(raw).strip().lower() != 'nan':
+                            re_nonre_second_sets = [c for c in str(raw).replace(' ', '').split(';') if c and c != '-']
                     experiment_dictionary[ X_Num_unique[-1] ].update({ 'RE_Techs': re_techs_list })
                     experiment_dictionary[ X_Num_unique[-1] ].update({ 'NonRE_Techs': nonre_techs_list })
                     experiment_dictionary[ X_Num_unique[-1] ].update({ 'Sum_To_Value': sum_to_value })
+                    experiment_dictionary[ X_Num_unique[-1] ].update({ 'Sum_To_Value_Raw': sum_to_value_raw })   # <<< SECONDARY
+                    experiment_dictionary[ X_Num_unique[-1] ].update({ 'Involved_Second_Sets_for_RE_and_NonRE_Tech': re_nonre_second_sets })
+                    # Optional two-anchor (intermediate-year) columns (opt-in per row).
+                    # Both must be present to activate two-anchor interpolation.
+                    intermediate_year = None
+                    intermediate_value = None
+                    if 'Intermediate_Year_of_Uncertainty' in uncertainty_table.columns:
+                        raw = uncertainty_table.loc[p, 'Intermediate_Year_of_Uncertainty']
+                        if raw is not None and str(raw).strip() and str(raw).strip().lower() != 'nan':
+                            try:
+                                intermediate_year = int(float(raw))
+                            except (TypeError, ValueError):
+                                intermediate_year = None
+                    if 'Intermediate_Value' in uncertainty_table.columns:
+                        raw = uncertainty_table.loc[p, 'Intermediate_Value']
+                        if raw is not None and str(raw).strip() and str(raw).strip().lower() != 'nan':
+                            try:
+                                intermediate_value = float(raw)
+                            except (TypeError, ValueError):
+                                intermediate_value = None
+                    experiment_dictionary[ X_Num_unique[-1] ].update({ 'Intermediate_Year': intermediate_year })
+                    experiment_dictionary[ X_Num_unique[-1] ].update({ 'Intermediate_Value': intermediate_value })
                     experiment_dictionary[ X_Num_unique[-1] ].update({ 'Futures':[x for x in range( 1, N+1 ) ] })
                     #
-                    if math_type in ['Time_Series', 'Discrete_Investments', 'Mult_Adoption_Curve', 'Mult_Restriction', 'Mult_Restriction_Start', 'Mult_Restriction_End', 'Timeslices_Curve', 'Constant', 'Logistic', 'Linear', 'Step']:
+                    if math_type in ['Time_Series', 'Discrete_Investments', 'Mult_Adoption_Curve', 'Mult_Restriction', 'Mult_Restriction_Start', 'Mult_Restriction_End', 'Timeslices_Curve', 'Constant', 'Logistic', 'Linear', 'Step', 'Shift', 'Ramp_Plateau', 'Exp_Plateau']:
                         experiment_dictionary[ X_Num_unique[-1] ].update({ 'Explored_Parameter_of_X':Explored_Parameter_of_X } )
                         experiment_dictionary[ X_Num_unique[-1] ].update({ 'Values':[0.0 for x in range( 1, N+1 ) ] })
+                        experiment_dictionary[ X_Num_unique[-1] ].update({ 'Intermediate_Values':[None for x in range( 1, N+1 ) ] })  # TWO-ANCHOR: per-future sampled intermediate multiplier
                         experiment_dictionary[ X_Num_unique[-1] ].update({ 'Emission_Years':[0.0 for x in range( 1, N+1 ) ] })
                         # # We fill the data for future n=1 // it is important to note that the future n=0 can have completely different parameters when values are not relative to baseline
                         # if str( uncertainty_table.loc[ p , 'Explored_Parameter_is_Relative_to_Baseline'] ) == 'YES':
@@ -1737,6 +3123,8 @@ if __name__ == '__main__':
                         #     experiment_dictionary[ int( uncertainty_table.loc[ p ,'X_Num'] ) ][ 'Values' ][0] = this_future_X_param[-1] # here n=0
                             #
                         experiment_dictionary[ int( uncertainty_table.loc[ p ,'X_Num'] ) ][ 'Values' ][0] = this_future_X_change[-1] # here n=0
+                        experiment_dictionary[ int( uncertainty_table.loc[ p ,'X_Num'] ) ][ 'Initial_Years' ][0] = this_future_X_start_year_list[-1]   # <<< MOVING YEAR
+                        experiment_dictionary[ int( uncertainty_table.loc[ p ,'X_Num'] ) ][ 'Intermediate_Values' ][0] = this_future_X_intermediate[-1]  # TWO-ANCHOR: here n=0
                         # if this_min_year != '-' and this_max_year != '-':
                         #     experiment_dictionary[ int( uncertainty_table.loc[ p ,'X_Num'] ) ][ 'Emission_Years' ][0] = int(round(this_future_X_change_year[-1],0)) # here n=0
                         # else:
@@ -1752,12 +3140,14 @@ if __name__ == '__main__':
                     #
                     X_Num_unique.append( int( uncertainty_table.loc[ p ,'X_Num'] ) )
                     #
-                    if math_type in ['Time_Series', 'Discrete_Investments', 'Mult_Adoption_Curve', 'Mult_Restriction', 'Mult_Restriction_Start', 'Mult_Restriction_End', 'Timeslices_Curve', 'Constant', 'Logistic', 'Linear', 'Step']:
+                    if math_type in ['Time_Series', 'Discrete_Investments', 'Mult_Adoption_Curve', 'Mult_Restriction', 'Mult_Restriction_Start', 'Mult_Restriction_End', 'Timeslices_Curve', 'Constant', 'Logistic', 'Linear', 'Step', 'Shift', 'Ramp_Plateau', 'Exp_Plateau']:
                         # if str( uncertainty_table.loc[ p , 'Explored_Parameter_is_Relative_to_Baseline'] ) == 'YES':
                         #     experiment_dictionary[ int( uncertainty_table.loc[ p ,'X_Num'] ) ][ 'Values' ][n] = this_future_X_change[-1]
                         # elif str( uncertainty_table.loc[ p , 'Explored_Parameter_is_Relative_to_Baseline'] ) == 'NO':
                         #     experiment_dictionary[ int( uncertainty_table.loc[ p ,'X_Num'] ) ][ 'Values' ][n] = this_future_X_param[-1]
                         experiment_dictionary[ int( uncertainty_table.loc[ p ,'X_Num'] ) ][ 'Values' ][n] = this_future_X_change[-1]
+                        experiment_dictionary[ int( uncertainty_table.loc[ p ,'X_Num'] ) ][ 'Initial_Years' ][n] = this_future_X_start_year_list[-1]   # <<< MOVING YEAR
+                        experiment_dictionary[ int( uncertainty_table.loc[ p ,'X_Num'] ) ][ 'Intermediate_Values' ][n] = this_future_X_intermediate[-1]  # TWO-ANCHOR: future n
                         # if this_min_year != '-' and this_max_year != '-':
                         #     experiment_dictionary[ int( uncertainty_table.loc[ p ,'X_Num'] ) ][ 'Emission_Years' ][0] = int(round(this_future_X_change_year[-1],0)) # here n=0
                         # else:
@@ -1772,6 +3162,57 @@ if __name__ == '__main__':
     # Diccionario con tabla de incertidumbre con N valores
     #print(experiment_dictionary)
     #sys.exit()
+    # <<< EXPERIMENT DESIGN EXPORT: one row per future, one column per X_Num,
+    # plus the sampled onset year for moving-year rows. Master row shows its
+    # integer draw (1..5) per future. Written next to this script as a CSV.
+    try:
+        # locate the master row (if any) once
+        _master_xnum = None
+        for _mx in experiment_dictionary:
+            if experiment_dictionary[_mx].get('Master_Influence', 'NO') == 'MASTER':
+                _master_xnum = _mx
+                break
+        _design_rows = []
+        for _n in range(N):
+            _row = {'Future': _n}
+            # single master_value column per future (blank if no master row)
+            _master_val = experiment_dictionary[_master_xnum]['Values'][_n] if _master_xnum is not None else ''
+            _row['master_value'] = _master_val
+            for _x in sorted(experiment_dictionary.keys()):
+                _infl = experiment_dictionary[_x].get('Master_Influence', 'NO')
+                _tag = f' [{_infl}]' if _infl in ('MASTER', 'DIRECT', 'INDIRECT') else ''
+                # <<< SECONDARY: follower rows (and any row whose X_Mathematical_Type
+                # is blank) never get a 'Values' list. Fall back to '' instead of
+                # letting a KeyError abort the whole design export.
+                _vals_x = experiment_dictionary[_x].get('Values')
+                _raw = _vals_x[_n] if _vals_x is not None else ''
+                _row[f'X{_x}_value{_tag}'] = _raw
+                # effective value = raw after master (DIRECT x master, INDIRECT / master)
+                _eff = _raw
+                if _master_xnum is not None and isinstance(_raw, (int, float)):
+                    try:
+                        _mv = float(_master_val)
+                        if _infl == 'DIRECT' and _mv != 0:
+                            _eff = _raw * _mv
+                        elif _infl == 'INDIRECT' and _mv != 0:
+                            _eff = _raw / _mv
+                    except (TypeError, ValueError):
+                        _eff = _raw
+                _row[f'X{_x}_value_effective'] = _eff
+                _iy = experiment_dictionary[_x].get('Initial_Years', None)
+                if _iy is not None:
+                    _row[f'X{_x}_onset_year'] = _iy[_n]
+            _design_rows.append(_row)
+        _design_df = pd.DataFrame(_design_rows)
+        _design_path = os.path.join(os.getcwd(), 'experiment_design.csv')
+        _design_df.to_csv(_design_path, index=False, sep=';')
+        print(f'  Experiment design written to: {_design_path}')
+        for _x in sorted(experiment_dictionary.keys()):
+            if experiment_dictionary[_x].get('Master_Influence', 'NO') == 'MASTER':
+                print(f'  Master (X_Num={_x}) per future: {experiment_dictionary[_x]["Values"]}')
+    except Exception as _e:
+        print(f'  WARNING: could not write experiment_design.csv: {_e}')
+    # <<< END EXPERIMENT DESIGN EXPORT
     
     '''''
     ################################# PART 2 #################################
@@ -1953,6 +3394,13 @@ if __name__ == '__main__':
             # Ciclo para las incertidumbres
             for u in range( 1, len(experiment_dictionary)+1 ):
 
+                # <<< SECONDARY: these rows perturb nothing during PART 3. They reallocate
+                # values that OTHER rows have already perturbed, so they are applied once at
+                # the end of PART 3 by apply_secondary_reallocation(). Skipping them here
+                # also keeps them out of the YES_*/DEP chain logic below.
+                if str(experiment_dictionary[u].get('Dependency_Flag', 'NO')).strip().upper() in SECONDARY_ALL_FLAGS:
+                    continue
+
                 #######################################################################
                 # DEPENDENCY CHECK: If this row (u) has Dependency_Flag=DEP,
                 # it depends on the nearest previous row with YES_*.
@@ -1971,7 +3419,7 @@ if __name__ == '__main__':
                     this_dep_flag = str(experiment_dictionary[u].get('Dependency_Flag', 'NO')).strip().upper()
                     # Check if this row is dependent (DEP or previous row is YES_*)
                     prev_dep_flag = str(experiment_dictionary[u-1].get('Dependency_Flag', 'NO')).strip().upper()
-                    is_dependent = this_dep_flag == 'DEP' or prev_dep_flag in ['YES_ADD', 'YES_PROP', 'YES_ELAST']
+                    is_dependent = this_dep_flag == 'DEP' or prev_dep_flag in ['YES_ADD', 'YES_PROP', 'YES_PROP_ELASTIC', 'YES_ELAST', 'YES_OFF']
 
                     if is_dependent:
                         # Search backwards for the nearest YES_* primary row
@@ -1979,7 +3427,7 @@ if __name__ == '__main__':
                         pri_dep_mode = None
                         for search_u in range(u-1, 0, -1):
                             search_flag = str(experiment_dictionary[search_u].get('Dependency_Flag', 'NO')).strip().upper()
-                            if search_flag in ['YES_ADD', 'YES_PROP', 'YES_ELAST']:
+                            if search_flag in ['YES_ADD', 'YES_PROP', 'YES_PROP_ELASTIC', 'YES_ELAST', 'YES_OFF']:
                                 pri_row = search_u
                                 pri_dep_mode = search_flag
                                 break
@@ -2036,6 +3484,10 @@ if __name__ == '__main__':
 
                         round_dep = 10
 
+                        # <<< YES_OFF: zeroing offset in years, taken from the DEP row.
+                        # Negative = zero the dependent EARLIER than the primary's switch-off.
+                        dep_offset_years = int(dep_info.get('Dep_Offset_Years', 0) or 0)
+
                         # For YES_ELAST, read the LHS-sampled elasticity for this future
                         dep_elasticity = None
                         if prev_dep_flag == 'YES_ELAST':
@@ -2043,19 +3495,176 @@ if __name__ == '__main__':
                                 dep_elasticity = float(dep_info['Values'][f-1])
                             except (KeyError, IndexError, TypeError):
                                 dep_elasticity = 1.0  # fallback to full proportional
+                            # NaN is not an exception, so catch it explicitly.
+                            if dep_elasticity != dep_elasticity:
+                                if f == 1:
+                                    print(f"  WARNING: Row {u} elasticity is NaN "
+                                          f"(check Min_Value/Max_Value). Falling back to e=1.0.")
+                                dep_elasticity = 1.0
+
+                        # <<< YES_PROP_ELASTIC: read the LHS-sampled scalar (drawn in the DEP
+                        # row's [Min_Value, Max_Value]) for this future. It multiplies the plain
+                        # proportional result: new_dep = baseline_dep * (new_pri/baseline_pri) * scale.
+                        dep_prop_scale = 1.0
+                        if prev_dep_flag == 'YES_PROP_ELASTIC':
+                            try:
+                                dep_prop_scale = float(dep_info['Values'][f-1])
+                            except (KeyError, IndexError, TypeError):
+                                dep_prop_scale = 1.0
+                            if dep_prop_scale != dep_prop_scale:  # NaN
+                                if f == 1:
+                                    print(f"  WARNING: Row {u} YES_PROP_ELASTIC scale is NaN "
+                                          f"(check Min_Value/Max_Value). Falling back to 1.0.")
+                                dep_prop_scale = 1.0
+
+                        # <<< STEP-DEP: a dependent row whose own X_Mathematical_Type is 'Step'.
+                        # Instead of the primary's prop/add/elast formula, it is pinned to a single
+                        # CONSTANT level chosen within the DEP row's [Min_Value, Max_Value]; the
+                        # position is driven by how far the primary sits above/below its baseline
+                        # (above -> nearer Max, below -> nearer Min). See compute_dep_values.
+                        dep_is_step = (str(dep_info.get('Math_Type', '')).strip() == 'Step')
+                        def _num_or_none(v):
+                            try:
+                                x = float(v)
+                                return x if x == x else None   # reject NaN
+                            except (TypeError, ValueError):
+                                return None
+                        step_min = _num_or_none(dep_info.get('Min_Value'))
+                        step_max = _num_or_none(dep_info.get('Max_Value'))
+                        pri_min_val = _num_or_none(pri_info.get('Min_Value'))
+                        pri_max_val = _num_or_none(pri_info.get('Max_Value'))
+                        if dep_is_step and (step_min is None or step_max is None):
+                            if f == 1:
+                                print(f"  WARNING: Row {u} is a Step DEP but Min/Max are missing "
+                                      f"or non-numeric; falling back to '{prev_dep_flag}' behaviour.")
+                            dep_is_step = False
+                        # Map the DEP row's onset year to a slice position (Step keeps the
+                        # dependent's baseline before the onset, then jumps to the level).
+                        step_onset_idx = 0
+                        dep_onset_year = None   # <<< STEP-DEP ONSET: year-based, robust to slice length
+                        if dep_is_step:
+                            _init_yr = dep_info.get('Initial_Year_of_Uncertainty', None)
+                            try:
+                                _iy = int(_init_yr) if _init_yr not in (None, '', '-') else None
+                            except (TypeError, ValueError):
+                                _iy = None
+                            if _iy is not None:
+                                dep_onset_year = _iy
+                                step_onset_idx = next((k for k, yy in enumerate(time_range_vector)
+                                                       if int(yy) >= _iy), 0)
 
                         # Helper: compute new dependent values based on dependency mode
-                        def compute_dep_values(dep_baseline, pri_new, pri_baseline, mode, elasticity, rnd):
+                        # dep_current = the dependent's values as they currently stand in
+                        # inherited_scenarios (== baseline unless an earlier row touched them).
+                        # YES_OFF uses dep_current so it acts as a pure overlay; the other
+                        # modes keep using dep_baseline (unchanged behaviour).
+                        def compute_dep_values(dep_baseline, dep_current, pri_new, pri_baseline, mode, elasticity, offset_years, rnd,
+                                               prop_scale=1.0, is_step_dep=False, step_lo=None, step_hi=None,
+                                               pri_lo=None, pri_hi=None, onset_idx=0,
+                                               dep_years=None, onset_year=None):
                             n_v = min(len(dep_baseline), len(pri_baseline))
+
+                            # <<< STEP-DEP: pin the dependent to a single CONSTANT level within
+                            # [step_lo, step_hi]. The level's position is set by the primary's
+                            # deviation from its own baseline at the last overlapping year with a
+                            # non-zero baseline (the Step 'target' year): above baseline -> nearer
+                            # step_hi, below -> nearer step_lo, exactly at baseline -> midpoint.
+                            # The deviation is normalised by the primary's declared multiplier
+                            # headroom (pri_hi-1 up, 1-pri_lo down) so a primary at the top of its
+                            # range lands on step_hi and at the bottom lands on step_lo; when the
+                            # primary range is not multiplier-like this defaults to +/-100%.
+                            if is_step_dep and step_lo is not None and step_hi is not None:
+                                ratio = None
+                                for i in range(n_v - 1, -1, -1):
+                                    if pri_baseline[i] != 0:
+                                        ratio = pri_new[i] / pri_baseline[i]
+                                        break
+                                if ratio is None:
+                                    t = 0.5
+                                else:
+                                    d = ratio - 1.0
+                                    up = (pri_hi - 1.0) if (pri_hi is not None and pri_hi > 1.0) else 1.0
+                                    dn = (1.0 - pri_lo) if (pri_lo is not None and pri_lo < 1.0) else 1.0
+                                    if d >= 0:
+                                        t = 0.5 + 0.5 * (min(1.0, d / up) if up > 0 else 0.0)
+                                    else:
+                                        t = 0.5 - 0.5 * (min(1.0, (-d) / dn) if dn > 0 else 0.0)
+                                t = max(0.0, min(1.0, t))
+                                level = step_lo + t * (step_hi - step_lo)
+                                # <<< STEP-DEP ONSET (year-based): a Step DEP -- pinned (Min==Max) OR
+                                # sampled -- must leave every year BEFORE its own
+                                # Initial_Year_of_Uncertainty at baseline, and apply the level only
+                                # from that year onward. Match by YEAR (dep_years) so it is correct
+                                # regardless of whether the slice length equals time_range_vector.
+                                if onset_year is not None and dep_years is not None and len(dep_years) >= n_v:
+                                    return [round(dep_baseline[i] if int(dep_years[i]) < int(onset_year)
+                                                  else level, rnd) for i in range(n_v)]
+                                # Fallbacks (no onset year declared, or no year vector available):
+                                if step_lo == step_hi:
+                                    # pinned override with no onset -> hold the level everywhere
+                                    return [round(level, rnd) for _ in range(n_v)]
+                                # sampled -> honour onset by index only when the slice is year-aligned
+                                _onset = onset_idx if len(dep_baseline) == len(time_range_vector) else 0
+                                out = []
+                                for i in range(n_v):
+                                    out.append(round(dep_baseline[i] if i < _onset else level, rnd))
+                                return out
+
+                            # <<< YES_OFF: find the year the PERTURBED primary switches off
+                            # (Y = first zero after its active block) and zero the dependent
+                            # from year Y + offset_years onward.
+                            #   offset_years = -1 -> dependent dies one year BEFORE the primary
+                            #   offset_years =  0 -> same year
+                            #   offset_years = +1 -> one year AFTER
+                            # off_idx = None -> nothing to do: either the primary never switches
+                            # off inside the horizon, or the offset pushes the cut past the end.
+                            off_idx = None
+                            hold_from = None
+                            hold_val = None
+                            if mode == 'YES_OFF':
+                                on = [i for i in range(len(pri_new)) if pri_new[i] != 0.0]
+                                if on and (on[-1] + 1) < len(pri_new):
+                                    _cut = (on[-1] + 1) + int(offset_years)
+                                    if _cut < n_v:
+                                        off_idx = max(0, _cut)
+
+                                # <<< YES_OFF (HOLD): the dependent's baseline stops carrying a
+                                # value once the primary retired in the BASE model (e.g.
+                                # TechnologyActivityDecreaseByModeLimit for PWRCOA002 is 0 after
+                                # 2042). If the sampled retirement is LATER than that, those empty
+                                # years must keep the last active value (the 2042 one) instead of
+                                # staying at 0 -- otherwise the technology is unconstrained in
+                                # exactly the years we just kept it alive.
+                                # So: hold the last nonzero value forward, up to the cut.
+                                dep_on = [i for i in range(n_v) if dep_current[i] != 0.0]
+                                if dep_on and (dep_on[-1] + 1) < n_v:
+                                    hold_from = dep_on[-1] + 1
+                                    hold_val = dep_current[dep_on[-1]]
+
                             result = []
                             for i in range(n_v):
-                                if mode == 'YES_ADD':
+                                if mode == 'YES_OFF':
+                                    # zeroing (from the cut) wins over the hold-forward fill,
+                                    # so an EARLY retirement still truncates correctly.
+                                    if off_idx is not None and i >= off_idx:
+                                        val = 0.0
+                                    elif hold_from is not None and i >= hold_from:
+                                        val = hold_val
+                                    else:
+                                        val = dep_current[i]
+                                elif mode == 'YES_ADD':
                                     val = dep_baseline[i] + (pri_new[i] - pri_baseline[i])
                                 elif mode == 'YES_PROP':
                                     if pri_baseline[i] != 0:
                                         val = dep_baseline[i] * (pri_new[i] / pri_baseline[i])
                                     else:
                                         val = dep_baseline[i]
+                                elif mode == 'YES_PROP_ELASTIC':
+                                    # proportional, then scaled by the LHS draw in [Min,Max]
+                                    if pri_baseline[i] != 0:
+                                        val = dep_baseline[i] * (pri_new[i] / pri_baseline[i]) * prop_scale
+                                    else:
+                                        val = dep_baseline[i] * prop_scale
                                 elif mode == 'YES_ELAST':
                                     if pri_baseline[i] != 0:
                                         pct_change = (pri_new[i] - pri_baseline[i]) / pri_baseline[i]
@@ -2130,6 +3739,13 @@ if __name__ == '__main__':
                                             continue
 
                                         dep_baseline = [float(v) for v in stable_scenarios[scenario_list[s]][dep_parameter]['value'][dep_indices[0]:dep_indices[-1]+1]]
+                                        # <<< STEP-DEP ONSET: the dependent slice's own year vector, used to
+                                        # apply the Step level strictly from the DEP row's Initial_Year onward.
+                                        dep_years = [int(y) for y in inherited_scenarios[scenario_list[s]][f][dep_parameter]['y'][dep_indices[0]:dep_indices[-1]+1]]
+                                        # <<< YES_OFF: the dependent's CURRENT values (possibly already
+                                        # perturbed by an earlier row), so YES_OFF overlays instead of
+                                        # silently reverting them to baseline.
+                                        dep_current = [float(v) for v in inherited_scenarios[scenario_list[s]][f][dep_parameter]['value'][dep_indices[0]:dep_indices[-1]+1]]
 
                                         # Build pri set_values: map from dep iteration indices,
                                         # but only include as many dimensions as the primary supports
@@ -2146,19 +3762,53 @@ if __name__ == '__main__':
                                             inherited_scenarios[scenario_list[s]][f][pri_parameter],
                                             pri_set_vals)
                                         if not pri_indices:
+                                            # <<< WHOLE-RANGE PIN: a pinned Step DEP (Min==Max) does not depend on
+                                            # the primary at all -- its level is constant. So a primary tech that
+                                            # happens not to resolve must NOT silently drop the dependent tech
+                                            # (this is what could leave some ';'-listed techs untouched). Write
+                                            # the constant across the whole slice for every dep tech.
+                                            if dep_is_step and step_min is not None and step_max is not None and step_min == step_max:
+                                                _pin_n = len(dep_baseline)
+                                                # <<< STEP-DEP ONSET: keep pre-onset years at baseline; pin from Initial_Year on.
+                                                if dep_onset_year is not None and len(dep_years) >= _pin_n:
+                                                    _pin_vals = [round(dep_baseline[i] if int(dep_years[i]) < int(dep_onset_year)
+                                                                       else step_min, round_dep) for i in range(_pin_n)]
+                                                else:
+                                                    _pin_vals = [round(step_min, round_dep) for _ in range(_pin_n)]
+                                                inherited_scenarios[scenario_list[s]][f][dep_parameter]['value'][dep_indices[0]:dep_indices[0]+_pin_n] = _pin_vals
                                             continue
 
                                         pri_new = [float(v) for v in inherited_scenarios[scenario_list[s]][f][pri_parameter]['value'][pri_indices[0]:pri_indices[-1]+1]]
                                         pri_baseline = [float(v) for v in stable_scenarios[scenario_list[s]][pri_parameter]['value'][pri_indices[0]:pri_indices[-1]+1]]
 
-                                        new_dep_values = compute_dep_values(dep_baseline, pri_new, pri_baseline, prev_dep_flag, dep_elasticity, round_dep)
+                                        # <<< YES_OFF: off_idx is a POSITION taken from pri_new but applied to
+                                        # the dependent's slice -- both must span the same year vector.
+                                        if prev_dep_flag == 'YES_OFF' and len(pri_new) != len(dep_baseline):
+                                            print(f"  WARNING: YES_OFF year-vector mismatch: "
+                                                  f"{pri_parameter}[{pri_sv1}] has {len(pri_new)} values but "
+                                                  f"{dep_parameter}[{this_set_first_dep}] has {len(dep_baseline)}. "
+                                                  f"Check Involved_Second_Sets_in_Osemosys (mode) on the DEP row.")
+
+                                        new_dep_values = compute_dep_values(dep_baseline, dep_current, pri_new, pri_baseline, prev_dep_flag, dep_elasticity, dep_offset_years, round_dep,
+                                                                            prop_scale=dep_prop_scale, is_step_dep=dep_is_step,
+                                                                            step_lo=step_min, step_hi=step_max,
+                                                                            pri_lo=pri_min_val, pri_hi=pri_max_val,
+                                                                            onset_idx=step_onset_idx,
+                                                                            dep_years=dep_years, onset_year=dep_onset_year)
 
                                         inherited_scenarios[scenario_list[s]][f][dep_parameter]['value'][dep_indices[0]:dep_indices[0]+len(new_dep_values)] = deepcopy(new_dep_values)
 
                         # Debug output for first future
                         if f == 1:
                             elast_str = f" | elasticity={dep_elasticity}" if prev_dep_flag == 'YES_ELAST' else ""
-                            print(f"  Dependency ({prev_dep_flag}): Row {u} dependent on Row {pri_row} | Scenario {scenario_list[s]} Future {f}{elast_str}")
+                            if prev_dep_flag == 'YES_OFF':
+                                elast_str = f" | offset={dep_offset_years:+d} yr(s)"
+                            if prev_dep_flag == 'YES_PROP_ELASTIC':
+                                elast_str = f" | prop_scale={dep_prop_scale}"
+                            mode_str = 'STEP-DEP' if dep_is_step else prev_dep_flag
+                            if dep_is_step:
+                                elast_str = f" | step in [{step_min},{step_max}] onset_idx={step_onset_idx}"
+                            print(f"  Dependency ({mode_str}): Row {u} dependent on Row {pri_row} | Scenario {scenario_list[s]} Future {f}{elast_str}")
 
                         continue  # Skip normal interpolation for this dependent row
                 #######################################################################
@@ -2166,6 +3816,23 @@ if __name__ == '__main__':
                 Exact_X = experiment_dictionary[u]['Exact_X']
                 X_Cat = experiment_dictionary[u]['Category']
                 Initial_Year_of_Uncertainty = experiment_dictionary[u]['Initial_Year_of_Uncertainty']
+                _orig_initial_year_of_uncertainty = Initial_Year_of_Uncertainty   # <<< VALUE_AT_INITIAL_YEAR: fixed reference year, captured BEFORE any moving-year overwrite
+
+                # <<< MASTER VARIABLE: the master row perturbs no parameter itself -> skip it.
+                # (fut_id advances once per future at the end of the f-loop, not per u.)
+                if experiment_dictionary[u].get('Master_Influence', 'NO') == 'MASTER':
+                    continue
+
+                # <<< MOVING YEAR: use THIS future's sampled onset (overwrites the fixed year;
+                # all downstream set-paths and dispatch_interpolation then pick it up).
+                _iy_list = experiment_dictionary[u].get('Initial_Years', None)
+                if _iy_list is not None and _iy_list[fut_id] not in (None, 0):
+                    Initial_Year_of_Uncertainty = int(_iy_list[fut_id])
+
+                # Two-anchor (intermediate-year) settings (None when not opted in)
+                Intermediate_Year = experiment_dictionary[u].get('Intermediate_Year', None)
+                Intermediate_Value = experiment_dictionary[u].get('Intermediate_Value', None)
+                Intermediate_Values = experiment_dictionary[u].get('Intermediate_Values', None)  # TWO-ANCHOR: per-future sampled multipliers (preferred over fixed Intermediate_Value)
                 # Extract crucial sets and parameters to be manipulated in the model:
                 Parameters_Involved = experiment_dictionary[u]['Exact_Parameters_Involved_in_Osemosys']
                 First_Involved = deepcopy( experiment_dictionary[u]['Involved_First_Sets_in_Osemosys'] )
@@ -2182,6 +3849,27 @@ if __name__ == '__main__':
                 # Relative_to_Baseline = experiment_dictionary[u]['Relative_to_Baseline']
                 # Extract the values:
                 Values_per_Future =  experiment_dictionary[u]['Values']
+
+                # <<< MASTER VARIABLE: adjust THIS row's value by the RAW master integer.
+                #   DIRECT -> X * master ; INDIRECT -> X / master ; NO -> unchanged.
+                _this_final_value = float(Values_per_Future[fut_id])
+                _this_intermediate_value = (Intermediate_Values[fut_id] if Intermediate_Values is not None else Intermediate_Value)
+                _MASTER_X_NUM = None
+                for _uu in experiment_dictionary:
+                    if experiment_dictionary[_uu].get('Master_Influence', 'NO') == 'MASTER':
+                        _MASTER_X_NUM = _uu
+                        break
+                if _MASTER_X_NUM is not None:
+                    _m_val = float(experiment_dictionary[_MASTER_X_NUM]['Values'][fut_id])
+                    _infl = experiment_dictionary[u].get('Master_Influence', 'NO')
+                    if _infl == 'DIRECT' and _m_val != 0:
+                        _this_final_value = _this_final_value * _m_val
+                        if _this_intermediate_value is not None:
+                            _this_intermediate_value = _this_intermediate_value * _m_val
+                    elif _infl == 'INDIRECT' and _m_val != 0:
+                        _this_final_value = _this_final_value / _m_val
+                        if _this_intermediate_value is not None:
+                            _this_intermediate_value = _this_intermediate_value / _m_val
                 # Emission_Years_per_Future =  experiment_dictionary[u]['Emission_Years']
                 # For the manipulation, we deploy consecutive actions on the system depending on every X parameter:
                 # NOTE 1: we will perform the changes in the consecutive order of the Uncertainty_Table, using distance as a final adjustment.
@@ -2217,7 +3905,7 @@ if __name__ == '__main__':
                         #         # sys.exit()
                         
                         #------------------------------------------------------------------------------------------------------------------------------------------#
-                        if Math_Type in ['Time_Series', 'Constant', 'Logistic', 'Linear', 'Step'] and Explored_Parameter_of_X in ['Final_Value', 'Final_Value_Multiplicative']:
+                        if Math_Type in ['Time_Series', 'Constant', 'Logistic', 'Linear', 'Step', 'Shift', 'Ramp_Plateau', 'Exp_Plateau'] and Explored_Parameter_of_X in ['Final_Value', 'Final_Value_Multiplicative', 'Onset_Year', 'Final_Year', 'Initial_Value_Multiplicative', 'Value_at_Initial_year_of_uncertainty']:   # <<< MOVING YEAR (Shift)
                             
                             
                             
@@ -2257,19 +3945,13 @@ if __name__ == '__main__':
                                             gap_list = [upper - lower for upper, lower in zip(value_list_upper, value_list)]
                                     #--------------------------------------------------------------------#
                                     # now that the value is extracted, we must manipulate the result and assign back
-                                    if Math_Type == 'Time_Series':
-                                        if Explored_Parameter_of_X == 'Final_Value_Multiplicative':
-                                            new_value_list = deepcopy(AUX.interpolation_multiplicative_final(time_list, value_list, float(Values_per_Future[fut_id]), last_year_analysis, Initial_Year_of_Uncertainty))
-                                        else:
-                                            new_value_list = deepcopy(AUX.interpolation_non_linear_final(time_list, value_list, float(Values_per_Future[fut_id]), last_year_analysis, Initial_Year_of_Uncertainty))
-                                    elif Math_Type == 'Constant':
-                                        new_value_list = deepcopy(AUX.interpolation_constant_trajectory(time_list, value_list, Initial_Year_of_Uncertainty))
-                                    elif Math_Type == 'Linear':
-                                        new_value_list = deepcopy(AUX.interpolation_linear(time_list, value_list, float(Values_per_Future[fut_id]), last_year_analysis, Initial_Year_of_Uncertainty))
-                                    elif Math_Type == 'Logistic':
-                                        new_value_list = deepcopy(AUX.interpolation_logistic_trajectory(time_list, value_list, float(Values_per_Future[fut_id]), last_year_analysis, Initial_Year_of_Uncertainty))
-                                    elif Math_Type == 'Step':
-                                        new_value_list = deepcopy(AUX.interpolation_step(time_list, value_list, float(Values_per_Future[fut_id]), Initial_Year_of_Uncertainty))
+                                    new_value_list = deepcopy(dispatch_interpolation(
+                                        Math_Type, Explored_Parameter_of_X,
+                                        time_list, value_list, _this_final_value,   # <<< MASTER VARIABLE
+                                        last_year_analysis, Initial_Year_of_Uncertainty,   # <<< MOVING YEAR (per-future onset)
+                                        Intermediate_Year,
+                                        _this_intermediate_value,
+                                        _orig_initial_year_of_uncertainty))  # <<< MASTER VARIABLE / TWO-ANCHOR / VALUE_AT_INITIAL_YEAR
 
 
 
@@ -2368,17 +4050,13 @@ if __name__ == '__main__':
                                             value_list = [ float( value_list[j] ) for j in range( len( value_list ) ) ]
                                             #--------------------------------------------------------------------#
                                             # now that the value is extracted, we must manipulate the result and assign back
-                                            if Math_Type == 'Time_Series':
-                                                if Explored_Parameter_of_X == 'Final_Value_Multiplicative':
-                                                    new_value_list = deepcopy(AUX.interpolation_multiplicative_final(time_list, value_list, float(Values_per_Future[fut_id]), last_year_analysis, Initial_Year_of_Uncertainty))
-                                                else:
-                                                    new_value_list = deepcopy(AUX.interpolation_non_linear_final(time_list, value_list, float(Values_per_Future[fut_id]), last_year_analysis, Initial_Year_of_Uncertainty))
-                                            elif Math_Type == 'Constant':
-                                                new_value_list = deepcopy(AUX.interpolation_constant_trajectory(time_list, value_list, Initial_Year_of_Uncertainty))
-                                            elif Math_Type == 'Logistic':
-                                                new_value_list = deepcopy(AUX.interpolation_logistic_trajectory(time_list, value_list, float(Values_per_Future[fut_id]), last_year_analysis, Initial_Year_of_Uncertainty))
-                                            elif Math_Type == 'Step':
-                                                new_value_list = deepcopy(AUX.interpolation_step(time_list, value_list, float(Values_per_Future[fut_id]), Initial_Year_of_Uncertainty))
+                                            new_value_list = deepcopy(dispatch_interpolation(
+                                                Math_Type, Explored_Parameter_of_X,
+                                                time_list, value_list, _this_final_value,   # <<< MASTER VARIABLE
+                                                last_year_analysis, Initial_Year_of_Uncertainty,   # <<< MOVING YEAR (per-future onset)
+                                                Intermediate_Year,
+                                                _this_intermediate_value,
+                                        _orig_initial_year_of_uncertainty))  # <<< MASTER VARIABLE / TWO-ANCHOR / VALUE_AT_INITIAL_YEAR
                                             #
                                             new_value_list_rounded = [ round(elem, round_cs) for elem in new_value_list ]
                                             #--------------------------------------------------------------------#``
@@ -2429,17 +4107,13 @@ if __name__ == '__main__':
                                                 value_list = [ float( value_list[j] ) for j in range( len( value_list ) ) ]
                                                 #--------------------------------------------------------------------#
                                                 # now that the value is extracted, we must manipulate the result and assign back
-                                                if Math_Type == 'Time_Series':
-                                                    if Explored_Parameter_of_X == 'Final_Value_Multiplicative':
-                                                        new_value_list = deepcopy(AUX.interpolation_multiplicative_final(time_list, value_list, float(Values_per_Future[fut_id]), last_year_analysis, Initial_Year_of_Uncertainty))
-                                                    else:
-                                                        new_value_list = deepcopy(AUX.interpolation_non_linear_final(time_list, value_list, float(Values_per_Future[fut_id]), last_year_analysis, Initial_Year_of_Uncertainty))
-                                                elif Math_Type == 'Constant':
-                                                    new_value_list = deepcopy(AUX.interpolation_constant_trajectory(time_list, value_list, Initial_Year_of_Uncertainty))
-                                                elif Math_Type == 'Logistic':
-                                                    new_value_list = deepcopy(AUX.interpolation_logistic_trajectory(time_list, value_list, float(Values_per_Future[fut_id]), last_year_analysis, Initial_Year_of_Uncertainty))
-                                                elif Math_Type == 'Step':
-                                                    new_value_list = deepcopy(AUX.interpolation_step(time_list, value_list, float(Values_per_Future[fut_id]), Initial_Year_of_Uncertainty))
+                                                new_value_list = deepcopy(dispatch_interpolation(
+                                                    Math_Type, Explored_Parameter_of_X,
+                                                    time_list, value_list, _this_final_value,   # <<< MASTER VARIABLE
+                                                    last_year_analysis, Initial_Year_of_Uncertainty,   # <<< MOVING YEAR (per-future onset)
+                                                    Intermediate_Year,
+                                                    _this_intermediate_value,
+                                        _orig_initial_year_of_uncertainty))  # <<< MASTER VARIABLE / TWO-ANCHOR / VALUE_AT_INITIAL_YEAR
                                                 #
                                                 new_value_list_rounded = [ round(elem, round_cs) for elem in new_value_list ]
                                                 #--------------------------------------------------------------------#``
@@ -2805,6 +4479,26 @@ if __name__ == '__main__':
     # =========================================================================
 
     # =========================================================================
+    # SECONDARY: reallocation between two groups, on top of the perturbations
+    # =========================================================================
+    # Rows whose Dependency column reads SECONDARY do not perturb anything on
+    # their own. They read the values the ordinary perturbations have just
+    # produced and move a sampled share from the NonRE_Techs group to the
+    # RE_Techs group (e.g. a modal shift from cars to buses), keeping the total
+    # of both groups intact by default. This has to run BEFORE the emission
+    # limit check, so that the check sees the final demand allocation.
+    # =========================================================================
+    secondary_log_dir = os.path.join(current_script_path_fix, 'Experimental_Platform',
+                                     'Logs', 'Secondary_Reallocation')
+    apply_secondary_reallocation(
+        inherited_scenarios, scenario_list, all_futures,
+        experiment_dictionary, df_Params_Sets_Vari,
+        dict_S_DICT_sets_structure, time_range_vector,
+        log_dir=secondary_log_dir,
+    )
+    # =========================================================================
+
+    # =========================================================================
     # FIX: Ensure AnnualEmissionLimit is consistent with perturbed demands
     # =========================================================================
     # When LHS perturbations increase demands (e.g., livestock), technologies
@@ -3073,4 +4767,3 @@ if __name__ == '__main__':
     ##########################################################################
     '''
     print( 'For all effects, this has been the end. It all took: ' + str( sum( time_list ) ) + ' seconds')
-    
