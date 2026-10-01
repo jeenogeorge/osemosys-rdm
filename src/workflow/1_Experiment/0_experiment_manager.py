@@ -157,9 +157,12 @@ def dispatch_interpolation(Math_Type, Explored_Parameter_of_X,
     # (a fixed-year row) O == Y and the hold window collapses to nothing.
     if Explored_Parameter_of_X == 'Value_at_Initial_year_of_uncertainty':
         _ref = reference_initial_year if reference_initial_year is not None else initial_year
+        # <<< PRE_TARGET_RAMP: for this explored parameter Intermediate_Year_of_Uncertainty
+        # is re-used as the RAMP START year R (same re-use as Ramp_Plateau). Blank -> no ramp.
         return interpolation_value_at_initial_year(
             time_list, value_list, final_value,
-            Math_Type, _ref, initial_year, last_year)
+            Math_Type, _ref, initial_year, last_year,
+            ramp_start_year=intermediate_year)
 
     # <<< RAMP_PLATEAU: handled BEFORE the two-anchor test, because it re-uses the SAME
     # column (Intermediate_Year_of_Uncertainty) with a different meaning -- the RAMP
@@ -431,9 +434,16 @@ def interpolation_double_step(time_list, value_list, level_1, level_2,
 # For Linear / Logistic / Time_Series the [O, Y) window RAMPS pre-target -> target so
 # the target is reached at Y (then flat); there the level is a multiplier on the
 # reference-year baseline rather than an absolute. Step is the path the interface uses.
+# <<< PRE_TARGET_RAMP: optional ramp_start_year R (< O). When set, the years R < yr < O
+# are REBUILT as a straight line from the baseline value at R (0.0 if R is not a model
+# year) to the SAMPLED target at O, so the intermediary years scale with the target:
+#   R=2025, target 50% at O=2030 -> 10 / 20 / 30 / 40 % in 2026..2029
+#   R=2025, target 30% at O=2030 ->  6 / 12 / 18 / 24 % in 2026..2029
+# Years <= R stay baseline. The hold window [O, Y) then holds the NEW O-1 value.
+_PRE_RAMP_DIAG_COUNT = [0]   # <<< PRE_TARGET_RAMP: limits diagnostic prints
 def interpolation_value_at_initial_year(time_list, value_list, target,
                                         math_type, reference_year, onset_year,
-                                        last_year):
+                                        last_year, ramp_start_year=None):
     years = [int(y) for y in time_list]
     vals = [float(v) for v in value_list]
     if not years:
@@ -443,6 +453,16 @@ def interpolation_value_at_initial_year(time_list, value_list, target,
     if Y < O:
         Y = O
     mt = str(math_type).strip()
+
+    # <<< PRE_TARGET_RAMP: normalise R; ignore it unless it lies before O.
+    R = None
+    if ramp_start_year is not None:
+        try:
+            R = int(ramp_start_year)
+        except (TypeError, ValueError):
+            R = None
+    if R is not None and R >= O:
+        R = None
 
     # pre-target level = baseline value of the year BEFORE the reference year.
     if (O - 1) in years:
@@ -459,11 +479,23 @@ def interpolation_value_at_initial_year(time_list, value_list, target,
         base_at_O = vals[years.index(O)] if O in years else pre_value
         target_level = base_at_O * float(target)          # multiplier on the reference-year baseline
 
+    # <<< PRE_TARGET_RAMP: ramp anchor and the rebuilt pre-target level.
+    if R is not None:
+        ramp_anchor = vals[years.index(R)] if R in years else 0.0
+        if (O - 1) > R:
+            pre_value = ramp_anchor + ((O - 1 - R) / float(O - R)) * (target_level - ramp_anchor)
+        else:
+            pre_value = ramp_anchor
+
     shaped = (mt in ('Linear', 'Logistic', 'Time_Series')) and (Y > O)
     out = []
     for i, yr in enumerate(years):
         if yr < O:
-            out.append(vals[i])                           # baseline, untouched
+            if R is not None and yr > R:                  # <<< PRE_TARGET_RAMP: R -> target at O
+                frac = (yr - R) / float(O - R)
+                out.append(ramp_anchor + frac * (target_level - ramp_anchor))
+            else:
+                out.append(vals[i])                       # baseline, untouched
         elif yr < Y:
             if shaped:                                    # ramp pre_value -> target across [O, Y)
                 frac = (yr - O) / float(Y - O)
@@ -474,6 +506,13 @@ def interpolation_value_at_initial_year(time_list, value_list, target,
                 out.append(pre_value)                     # Step: hold the pre-target level
         else:
             out.append(target_level)                      # onset reached -> flat target
+    # <<< PRE_TARGET_RAMP: diagnostic -- first few calls only.
+    if _PRE_RAMP_DIAG_COUNT[0] < 6:
+        _PRE_RAMP_DIAG_COUNT[0] += 1
+        _show = [(yr, round(a, 4), round(b, 4)) for yr, a, b in zip(years, vals, out)
+                 if yr <= O + 1]
+        print(f'    PRE_TARGET_RAMP diag: R={R} O={O} Y={Y} target={target} '
+              f'(year, baseline, new): {_show}')
     return out
 
 
@@ -1035,6 +1074,13 @@ def fix_re_nonre_share_per_row(inherited_scenarios, scenario_list, all_futures,
             initial_year_int = int(initial_year) if initial_year is not None else None
         except (TypeError, ValueError):
             initial_year_int = None
+        # <<< PRE_TARGET_RAMP: the RE side is also rewritten in R < yr < O, so the NonRE
+        # side must be rebalanced from R+1 too, otherwise |RE|+|NonRE| != Sum_To_Value there.
+        if (row_info.get('Explored_Parameter_of_X') == 'Value_at_Initial_year_of_uncertainty'
+                and initial_year_int is not None):
+            _r = row_info.get('Intermediate_Year')
+            if _r is not None and int(_r) < initial_year_int:
+                initial_year_int = int(_r) + 1
 
         n_rows_active += 1
         print(f'    RE/NonRE Fix [X_Num={x_num}]: parameter={parameter}, '
@@ -3106,6 +3152,11 @@ if __name__ == '__main__':
                             except (TypeError, ValueError):
                                 intermediate_value = None
                     experiment_dictionary[ X_Num_unique[-1] ].update({ 'Intermediate_Year': intermediate_year })
+                    # <<< PRE_TARGET_RAMP: confirm what was read for Value_at_Initial rows.
+                    if Explored_Parameter_of_X == 'Value_at_Initial_year_of_uncertainty':
+                        print(f"PRE_TARGET_RAMP: X_Num={uncertainty_table.loc[p, 'X_Num']} "
+                              f"ramp start (Intermediate_Year_of_Uncertainty) read as "
+                              f"{intermediate_year!r}; Initial_Year={Initial_Year_of_Uncertainty_EP}")
                     experiment_dictionary[ X_Num_unique[-1] ].update({ 'Intermediate_Value': intermediate_value })
                     experiment_dictionary[ X_Num_unique[-1] ].update({ 'Futures':[x for x in range( 1, N+1 ) ] })
                     #
@@ -3517,6 +3568,15 @@ if __name__ == '__main__':
                                           f"(check Min_Value/Max_Value). Falling back to 1.0.")
                                 dep_prop_scale = 1.0
 
+                        # <<< ELASTIC ONSET FIX: the YES_PROP_ELASTIC scale must only apply from the
+                        # DEP row's own Initial_Year_of_Uncertainty. Before that year the dependent
+                        # keeps its baseline (the primary's ratio is 1 there, so without this guard
+                        # the DEP draw multiplied the WHOLE series, e.g. CO_wxl93 x2.07 from 2023).
+                        try:
+                            dep_scale_onset_year = int(dep_info.get('Initial_Year_of_Uncertainty'))
+                        except (TypeError, ValueError):
+                            dep_scale_onset_year = None
+
                         # <<< STEP-DEP: a dependent row whose own X_Mathematical_Type is 'Step'.
                         # Instead of the primary's prop/add/elast formula, it is pinned to a single
                         # CONSTANT level chosen within the DEP row's [Min_Value, Max_Value]; the
@@ -3561,7 +3621,8 @@ if __name__ == '__main__':
                         def compute_dep_values(dep_baseline, dep_current, pri_new, pri_baseline, mode, elasticity, offset_years, rnd,
                                                prop_scale=1.0, is_step_dep=False, step_lo=None, step_hi=None,
                                                pri_lo=None, pri_hi=None, onset_idx=0,
-                                               dep_years=None, onset_year=None):
+                                               dep_years=None, onset_year=None,
+                                               scale_onset_year=None):
                             n_v = min(len(dep_baseline), len(pri_baseline))
 
                             # <<< STEP-DEP: pin the dependent to a single CONSTANT level within
@@ -3661,10 +3722,16 @@ if __name__ == '__main__':
                                         val = dep_baseline[i]
                                 elif mode == 'YES_PROP_ELASTIC':
                                     # proportional, then scaled by the LHS draw in [Min,Max]
-                                    if pri_baseline[i] != 0:
-                                        val = dep_baseline[i] * (pri_new[i] / pri_baseline[i]) * prop_scale
+                                    # <<< ELASTIC ONSET FIX: scale = 1.0 before the DEP row's onset year
+                                    if (scale_onset_year is not None and dep_years is not None
+                                            and i < len(dep_years) and int(dep_years[i]) < scale_onset_year):
+                                        s_i = 1.0
                                     else:
-                                        val = dep_baseline[i] * prop_scale
+                                        s_i = prop_scale
+                                    if pri_baseline[i] != 0:
+                                        val = dep_baseline[i] * (pri_new[i] / pri_baseline[i]) * s_i
+                                    else:
+                                        val = dep_baseline[i] * s_i
                                 elif mode == 'YES_ELAST':
                                     if pri_baseline[i] != 0:
                                         pct_change = (pri_new[i] - pri_baseline[i]) / pri_baseline[i]
@@ -3794,7 +3861,8 @@ if __name__ == '__main__':
                                                                             step_lo=step_min, step_hi=step_max,
                                                                             pri_lo=pri_min_val, pri_hi=pri_max_val,
                                                                             onset_idx=step_onset_idx,
-                                                                            dep_years=dep_years, onset_year=dep_onset_year)
+                                                                            dep_years=dep_years, onset_year=dep_onset_year,
+                                                                            scale_onset_year=dep_scale_onset_year)
 
                                         inherited_scenarios[scenario_list[s]][f][dep_parameter]['value'][dep_indices[0]:dep_indices[0]+len(new_dep_values)] = deepcopy(new_dep_values)
 
@@ -3804,7 +3872,7 @@ if __name__ == '__main__':
                             if prev_dep_flag == 'YES_OFF':
                                 elast_str = f" | offset={dep_offset_years:+d} yr(s)"
                             if prev_dep_flag == 'YES_PROP_ELASTIC':
-                                elast_str = f" | prop_scale={dep_prop_scale}"
+                                elast_str = f" | prop_scale={dep_prop_scale} from {dep_scale_onset_year}"
                             mode_str = 'STEP-DEP' if dep_is_step else prev_dep_flag
                             if dep_is_step:
                                 elast_str = f" | step in [{step_min},{step_max}] onset_idx={step_onset_idx}"
