@@ -260,13 +260,29 @@ def interpolation_shift_onset(time_list, value_list, sampled_onset_year):
 # EARLIER retirement (shrinks the plateau) and LATER retirement (extends the
 # 0.6 into years that were originally 0).
 def interpolation_final_year(time_list, value_list, sampled_final_year):
+    # Y = first year the value becomes 0 (same convention as before: sampling the
+    # baseline's own first-zero year reproduces the baseline exactly).
+    #   EARLIER end (Y <= last active year): years >= Y set to 0.
+    #   LATER end   (Y >  last active year + 1): years after the last active year and
+    #               before Y are filled with the LAST active value.
+    # Every other year keeps its ORIGINAL value: leading zeros before the active
+    # block, and the shape of the active block itself (no flattening).
     vals = [float(v) for v in value_list]
     nz = [i for i, v in enumerate(vals) if v != 0.0]
     if not nz:
         return vals
-    active = vals[nz[0]]          # the pre-drop level (e.g. 0.6)
-    Y = int(sampled_final_year)   # first year the value becomes 0
-    return [active if int(y) < Y else 0.0 for y in time_list]
+    last = nz[-1]                 # last active (nonzero) index in the baseline
+    last_val = vals[last]         # value carried forward when the end is extended
+    Y = int(sampled_final_year)
+    out = []
+    for i, y in enumerate(time_list):
+        if int(y) >= Y and i >= nz[0]:
+            out.append(0.0)       # truncate (only from the active block onward)
+        elif i > last:
+            out.append(last_val)  # extend the end up to Y-1
+        else:
+            out.append(vals[i])   # untouched original value
+    return out
 
 
 # <<< RAMP_PLATEAU: baseline -> linear ramp -> flat plateau.
@@ -441,6 +457,7 @@ def interpolation_double_step(time_list, value_list, level_1, level_2,
 #   R=2025, target 30% at O=2030 ->  6 / 12 / 18 / 24 % in 2026..2029
 # Years <= R stay baseline. The hold window [O, Y) then holds the NEW O-1 value.
 _PRE_RAMP_DIAG_COUNT = [0]   # <<< PRE_TARGET_RAMP: limits diagnostic prints
+_YES_OFF_NOTE_COUNT = [0]    # <<< HOLD-FROM FIX: limits YES_OFF baseline/offset notes
 def interpolation_value_at_initial_year(time_list, value_list, target,
                                         math_type, reference_year, onset_year,
                                         last_year, ramp_start_year=None):
@@ -1877,6 +1894,21 @@ def set_first_list( Executed_Scenario ):
     first_list = [e for e in first_list_raw if ( '.csv' not in e ) and ( 'Table' not in e ) and ( '.py' not in e ) and ( '__pycache__' not in e ) ]
 
 ############################################################################################################################################################################################################
+# <<< NUMERICAL RE-SOLVE: read the solution status from a CPLEX .sol (XML) header.
+CPLEX_STAT_OPTIMAL_INFEAS = 5   # "optimal with unscaled infeasibilities"
+def _cplex_sol_status(sol_path):
+    """Return (solutionStatusValue:int|None, solutionStatusString:str) from a CPLEX .sol file."""
+    try:
+        with open(sol_path, 'r', errors='ignore') as fh:
+            head = fh.read(8000)
+    except OSError:
+        return None, ''
+    m_val = re.search(r'solutionStatusValue="(\d+)"', head)
+    m_str = re.search(r'solutionStatusString="([^"]*)"', head)
+    return (int(m_val.group(1)) if m_val else None,
+            m_str.group(1) if m_str else '')
+
+############################################################################################################################################################################################################
 def main_executer(n1, Executed_Scenario, time_vector, scenario_list,solver,osemosys_model,parameters_to_print,threads_cplex_gurobi=1,time_cbc=0):
     print('# ' + str(n1+1) + ' of ' + Executed_Scenario )
     set_first_list( Executed_Scenario )
@@ -1911,7 +1943,18 @@ def main_executer(n1, Executed_Scenario, time_vector, scenario_list,solver,osemo
             elif solver == 'cplex':
                 if os.path.exists(output_file + '.sol'):
                     shutil.os.remove(output_file + '.sol')
-                str_solve = 'cplex -c "read ' + str( output_file ) + '.lp" "set threads ' + str( threads_cplex_gurobi ) + '" "optimize" "write ' + str( output_file ) + '.sol"'
+                # <<< CPLEX TIME LIMIT: per-future log file + wall-clock time limit (seconds)
+                # read from the Setup sheet's Time_CBC cell. 0/blank -> no limit (a literal
+                # 'set timelimit 0' would stop CPLEX immediately).
+                cplex_opts = (
+                    '"set threads ' + str( threads_cplex_gurobi ) + '" '
+                    '"set logfile ' + str( output_file ) + '.log" '
+                )
+                if time_cbc and int(time_cbc) > 0:
+                    cplex_opts += '"set timelimit ' + str( int(time_cbc) ) + '" '
+                str_solve = ('cplex -c "read ' + str( output_file ) + '.lp" '
+                             + cplex_opts +
+                             '"optimize" "write ' + str( output_file ) + '.sol"')
 
             elif solver == 'gurobi':
                 if os.path.exists(output_file + '.sol'):
@@ -1920,8 +1963,51 @@ def main_executer(n1, Executed_Scenario, time_vector, scenario_list,solver,osemo
         os.system( str_start and str_solve )
         time.sleep(1)
         #
+        # <<< NUMERICAL RE-SOLVE: CPLEX status 5 = "optimal with unscaled infeasibilities"
+        # (optimal on the scaled model, but constraint violations above tolerance once
+        # unscaled). Re-solve once with numerically safer settings so the future ends up
+        # cleanly 'optimal' or 'infeasible'. If status 5 persists, the .sol is kept but a
+        # flag file is written so the future can be excluded from RDM metrics.
+        if solver == 'cplex' and os.path.exists(output_file + '.sol'):
+            _st_code, _st_str = _cplex_sol_status(output_file + '.sol')
+            if _st_code == CPLEX_STAT_OPTIMAL_INFEAS:
+                print(f'!!! {str_scen}_{str_fut}: "{_st_str}" -> numerically safe CPLEX re-solve')
+                shutil.copyfile(output_file + '.sol', output_file + '_first_attempt.sol')
+                os.remove(output_file + '.sol')
+                str_resolve = ('cplex -c "set read scale 1" "read ' + str( output_file ) + '.lp" '
+                               '"set threads ' + str( threads_cplex_gurobi ) + '" '
+                               '"set logfile ' + str( output_file ) + '_resolve.log" ')
+                if time_cbc and int(time_cbc) > 0:
+                    str_resolve += '"set timelimit ' + str( int(time_cbc) ) + '" '
+                str_resolve += ('"set emphasis numerical y" '
+                                '"set lpmethod 2" '
+                                '"set simplex tolerances markowitz 0.5" '
+                                '"display problem stats" '
+                                '"optimize" '
+                                '"display solution quality" '
+                                '"write ' + str( output_file ) + '.sol"')
+                os.system( str_resolve )
+                time.sleep(1)
+                if os.path.exists(output_file + '.sol'):
+                    _st2_code, _st2_str = _cplex_sol_status(output_file + '.sol')
+                    print(f'    {str_scen}_{str_fut}: re-solve status = {_st2_str} ({_st2_code})')
+                    if _st2_code == CPLEX_STAT_OPTIMAL_INFEAS:
+                        with open(output_file + '_NUMERICAL_WARNING.txt', 'w') as _fw:
+                            _fw.write(f'{str_scen}_{str_fut}: still "{_st2_str}" after numerically safe re-solve.\n'
+                                      f'Treat as numerically unreliable; exclude from RDM metrics.\n'
+                                      f'See {output_file}_resolve.log (problem stats + solution quality).\n')
+                else:
+                    print(f'    {str_scen}_{str_fut}: re-solve wrote no .sol (infeasible or time limit). '
+                          f'See {output_file}_resolve.log')
+        #
 
         if solver == 'cbc' or solver == 'cplex' or solver == 'gurobi':
+            # <<< CPLEX TIME LIMIT: a timed-out or infeasible future may leave no .sol;
+            # skip post-processing instead of crashing this process.
+            if not os.path.exists(output_file + '.sol'):
+                print(f'!!! No .sol for {str_scen}_{str_fut} (time limit or infeasible) '
+                      f'-- skipping post-processing. See {output_file}.log')
+                return
             AUX.data_processor_new(output_file + '.sol',
                                    './workflow/1_Experiment/0_From_Confection/B1_Model_Structure.xlsx',
                                    str_scen,
@@ -2327,7 +2413,7 @@ def function_C_mathprog_parallel( fut_index, scen, inherited_scenarios, unpackag
     all_data_row = []
     all_data_row_partial = []
     #
-    combination_list = []
+    combination_index = {}   # <<< COMBINATION-KEY FIX: label tuple -> row position
     synthesized_all_data_row = []
     #
     # memory elements for all OSeMOSYS indexes:
@@ -2366,27 +2452,26 @@ def function_C_mathprog_parallel( fut_index, scen, inherited_scenarios, unpackag
             single_data_row.append( scen )
             single_data_row.append( scenario_list[scen] )
             #
-            strcode = ''
+            # <<< COMBINATION-KEY FIX: the row key is the TUPLE of the actual set labels.
+            # It used to be the per-set counters glued together without a separator
+            # (e.g. f=1,t=23 and f=12,t=3 both gave '123'), so two different label
+            # combinations could share a key. The second one's value was then written
+            # onto the first one's row and its own row never appeared in *_Input.csv /
+            # .parquet (e.g. OutputActivityRatio LNDOTCHI/CRPOTC landed on
+            # BSTOPTOURHET/TOURHET). The solver's .txt file was never affected; only
+            # this input table (and everything read from it) was.
+            key_parts = []
             #
             for key in index_keys_ordered:
-                cfg = index_config[key]
                 if key in this_p_index_list:
                     value = this_scenario_data[ parameters_to_print[p] ][key][n]
                     single_data_row.append(value)
-                    if value not in cfg['unique_list']:
-                        cfg['unique_list'].append(value)
-                        cfg['unique_counter_list'].append(cfg['counter'])
-                        cfg['counter_list'].append(cfg['counter'])
-                        cfg['counter'] += 1
-                    else:
-                        cfg['counter_list'].append( cfg['unique_counter_list'][ cfg['unique_list'].index(value) ] )
-                    strcode += str(cfg['counter_list'][-1])
+                    key_parts.append(str(value))
                 else:
                     single_data_row.append('')
-                    strcode += cfg['padding']
+                    key_parts.append('')
             #
-            this_combination_str = str(1) + strcode # deepcopy( single_data_row )
-            this_combination = int( this_combination_str )
+            this_combination = tuple(key_parts)
             #
             for aux_p in range( len(basic_header_elements), len(basic_header_elements) + len( parameters_to_print ) ):
                 if aux_p == p + len(basic_header_elements):
@@ -2399,11 +2484,11 @@ def function_C_mathprog_parallel( fut_index, scen, inherited_scenarios, unpackag
             all_data_row.append( single_data_row )
             all_data_row_partial.append( single_data_row_partial )
             #
-            if this_combination not in combination_list:
-                combination_list.append( this_combination )
+            if this_combination not in combination_index:
+                combination_index[ this_combination ] = len( synthesized_all_data_row )
                 synthesized_all_data_row.append( single_data_row )
             else:
-                ref_combination_index = combination_list.index( this_combination )
+                ref_combination_index = combination_index[ this_combination ]
                 ref_parameter_index = input_params_table_headers.index( parameters_to_print[p] )
                 synthesized_all_data_row[ ref_combination_index ][ ref_parameter_index ] = deepcopy( single_data_row_partial[ ref_parameter_index-len( basic_header_elements ) ] )
                 #
@@ -3696,11 +3781,34 @@ if __name__ == '__main__':
                                 # years must keep the last active value (the 2042 one) instead of
                                 # staying at 0 -- otherwise the technology is unconstrained in
                                 # exactly the years we just kept it alive.
-                                # So: hold the last nonzero value forward, up to the cut.
+                                # So: hold the last value forward, up to the cut.
+                                # <<< HOLD-FROM FIX: the hold may only fill years the BASELINE
+                                # does not cover, i.e. years on or after the BASELINE cut:
+                                #   base_cut = (primary baseline's last nonzero + 1) + offset_years
+                                # (the same rule as the sampled cut above, applied to the
+                                # primary's baseline). Every year before base_cut keeps the
+                                # dependent's baseline value exactly. The value carried forward is
+                                # the dependent's value in the year just before base_cut; if that
+                                # is 0 nothing is held.
+                                # It used to start right after the dependent's last nonzero year,
+                                # so a dependent whose baseline ends early (PWRCOA002's decrease
+                                # limit is 0.05 only for 2022-2024, row 119) was filled with 0.05
+                                # from 2025 -- changing baseline years long before
+                                # Initial_Year_of_Uncertainty.
                                 dep_on = [i for i in range(n_v) if dep_current[i] != 0.0]
-                                if dep_on and (dep_on[-1] + 1) < n_v:
-                                    hold_from = dep_on[-1] + 1
-                                    hold_val = dep_current[dep_on[-1]]
+                                pri_b_on = [i for i in range(min(n_v, len(pri_baseline))) if pri_baseline[i] != 0.0]
+                                if dep_on and pri_b_on:
+                                    _base_cut = (pri_b_on[-1] + 1) + int(offset_years)
+                                    if 1 <= _base_cut < n_v and dep_current[_base_cut - 1] != 0.0:
+                                        hold_from = max(dep_on[-1] + 1, _base_cut)
+                                        hold_val = dep_current[_base_cut - 1]
+                                    if (dep_on[-1] + 1) != _base_cut and _YES_OFF_NOTE_COUNT[0] < 12:
+                                        _YES_OFF_NOTE_COUNT[0] += 1
+                                        print(f"  NOTE (YES_OFF): dependent baseline ends at index {dep_on[-1]} but the "
+                                              f"baseline cut (primary off + offset {int(offset_years):+d}) is index "
+                                              f"{_base_cut}. Baseline years are kept as they are; "
+                                              f"{'no hold-forward' if hold_from is None else 'hold value ' + str(hold_val)}. "
+                                              f"Check Dep_Offset_Years if the dependent should extend with the primary.")
 
                             result = []
                             for i in range(n_v):
